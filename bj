@@ -1093,10 +1093,13 @@ def cmd_doctor(ctx, args):
     have = True
     if ctx.cfg.get("password_cmd"):
         src = "password_cmd"
-        if plat == "darwin":
-            have = bool(shutil.which("security"))
-        else:
-            have = bool(shutil.which("secret-tool") or shutil.which("pass") or True)
+        probe = subprocess.run(["sh", "-c", ctx.cfg["password_cmd"]],
+                               capture_output=True, text=True)
+        if probe.returncode != 0 or not probe.stdout.strip():
+            have = False
+            src = "password_cmd（取不到密码，先跑 bj init）"
+        elif plat == "darwin" and not shutil.which("security"):
+            have = False
     elif ctx.cfg.get("password_file"):
         src = "password_file"
         pf = os.path.expanduser(ctx.cfg["password_file"])
@@ -1126,6 +1129,8 @@ def cmd_doctor(ctx, args):
             print(f"  {'ssh 别名':8s} 缺失   ~/.ssh/config 里没有 {host}")
             ok = False
 
+    if not have:
+        ok = False
     print("\n结论: " + ("环境就绪" if ok else "有缺失项，按上面提示补齐"))
     if not have:
         print("密码：bj init 交互输入（不回显）")
