@@ -155,6 +155,7 @@ bj sh 'hostname; qstat -u $USER'
 
 | 命令 | 作用 |
 |---|---|
+| `bj --version` | 报版本号，反馈问题先贴这个 |
 | `bj list` | 列出配置的目标 |
 | `bj up` / `reconnect` / `down` / `status` / `attach` | 连接管理，`attach` 用于全屏交互程序 |
 | `bj probe <0\|1\|2> [--class ..] [--asset ..]` | 分级探测菜单候选，输出 JSON |
