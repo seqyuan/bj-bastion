@@ -1,6 +1,6 @@
 ---
 name: bastion-cluster
-version: 1.0.2
+version: 1.1.0
 description: 通过交互式菜单堡垒机在本机操作集群。用户提到堡垒机、集群、qsub、qstat、投递或查看任务、登录节点，或在项目里读写远端脚本与数据、启动节点服务、查找集群文件时使用。
 ---
 
@@ -9,6 +9,33 @@ description: 通过交互式菜单堡垒机在本机操作集群。用户提到�
 目标环境的堡垒机是**自研菜单式跳板**（banner `SSH-2.0-TERM-SSHD` 这一类）：ssh 登录后要用序号或名字选「资产分类 → 目标节点 → 登录账号」，不是标准 SSH 跳板。因此 `ProxyJump`、`sshpass`、VSCode Remote-SSH、端口转发全部不可用（`-L`/`-D` 实测被服务端拒绝）。
 
 `bj` 用持久的 pty（tmux 或纯 Python，见下）承载会话、自动过菜单、注入命令、读回屏幕，是当前唯一能无人化的通路。
+
+## 会话健康（v1.1.0 起）
+
+`bj` 把会话分成三态，**不要把它们混为一谈**：
+
+| 状态 | 含义 | 该做什么 |
+|---|---|---|
+| `ok` | shell 可交互 | 正常发命令 |
+| `busy` | 会话在、ssh 在，但 ping 不回 —— 远端多半在跑长任务 | **不要重连**，加大 `--timeout` 或等它结束 |
+| `dead` | 会话不存在 / ssh 已退出 / 屏幕尾部有断线特征 / 卡在登录菜单 | `bj` 会自动重连，无需人工干预 |
+
+机器可读判定：
+
+```bash
+bj health              # {"state":"ok|busy|dead", ...}
+bj health --strict      # dead 时退出码 1，便于脚本判断
+```
+
+`bj sh` 超时后不再无条件重连。若判定 `busy`，会明确报「未自动重连，以免杀掉正在运行的作业」并保留会话；只有 `dead` 才自愈重连。因此看到超时错误时，先 `bj health` 看状态，别急着 `bj reconnect`。
+
+pty 后端的 daemon 在 ssh 进程退出后会自行删除 run file 并释放端口；`bj down` / 切换目标时还会按 pid 兜底清掉无响应的残留进程。所以**不会再出现「alive=false 却仍占着堡垒机唯一名额」的僵死会话**。如果遇到 `account is locked`，先 `bj down` 清一次再重试。
+
+## MCP（可选入口）
+
+如果当前客户端是 Cursor / Claude Desktop 这类不方便直接跑 shell 的工具，或需要统一审计，可以把 `bj` 挂成 MCP server（`bj-mcp`，零第三方依赖）。配置与 12 个工具见仓库 [MCP.md](MCP.md)。
+
+**边界**：MCP 只替换执行层。本文件里的首次引导、`bj init` 密码输入、菜单选择仍然照旧，不要试图通过 MCP 完成。MCP 里也没有密码。同一时刻只让一个入口（skill 或 MCP）活跃，否则堡垒机的并发限制会关掉旧会话。
 
 ## TERM-SSHD 的已知行为（都实测过）
 
@@ -118,7 +145,8 @@ bj sh 'hostname; whoami'        # 能返回即完成
 
 ```bash
 bj list          # 看已配置的目标
-bj status        # 看当前目标是否已连接、用的哪级缓存
+bj status        # 看当前目标是否已连接、用的哪级缓存、健康三态
+bj health        # 机器可读的 ok/busy/dead（MCP 与脚本用）
 ```
 
 **优先级**：命令行 `-p` > 项目 `AGENTS.md` 的 `## 集群` 段 > 环境变量 `BJ_PROFILE` > `default`。
@@ -203,8 +231,11 @@ bj attach                                 # 人工接管，全屏交互程序用
 | 现象 | 处理 |
 |---|---|
 | `登录未完成` + 最后几行有菜单 | 名字匹配失败，跑 `bj -p <目标> probe <层级>` 重新对一次 |
-| `命令 Ns 未返回` | 命令可能在等输入；确认远端状态后 `bj reconnect` |
+| `登录未完成` + 最后几行有菜单 | 名字匹配失败，跑 `bj -p <目标> probe <层级>` 重新对一次 |
+| `命令 Ns 未返回` | 先看 `bj health`。`busy` 说明长任务在跑，加大 `--timeout` 或等它结束，**别重连**；`dead` 会自动重连 |
 | `bj: 没有这个目标` | `bj list` 看可用名，或检查 AGENTS.md 的 profile 拼写 |
 | `探测失败: @@FAIL@@nopassword` | 没配密码来源，跑 `bj init` |
 | 堡垒机报 `Network is unreachable` | 网络抖动，等 30 秒再试，先 `nc -z <堡垒机> <端口>` 确认 |
+| `account is locked` | 并发信号，不是封号。`bj down` 清一次残留会话，等 1-5 分钟再试，期间不要反复重连 |
 | 第二个目标连不上 | 并发会话限制，`bj down` 再切 |
+| 会话僵死（连不上又报已连接） | `bj down` 会跨后端按 pid 兜底清理；再 `bj up` |

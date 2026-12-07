@@ -9,6 +9,7 @@ CONF_DIR="$HOME/.bj"
 mkdir -p "$BIN_DIR" "$CONF_DIR"
 
 install -m 755 "$HERE/bj"        "$BIN_DIR/bj"
+install -m 755 "$HERE/bj_mcp.py" "$BIN_DIR/bj-mcp"
 install -m 755 "$HERE/login.exp" "$CONF_DIR/login.exp"
 
 if [ -f "$CONF_DIR/config" ]; then
@@ -29,3 +30,6 @@ echo "  1. 在 ~/.ssh/config 里配好堡垒机别名（对应 config 里的 hos
 echo "  2. bj init                  # 交互式输入密码，存入系统凭据库"
 echo "  3. bj probe 0               # 探测第一级菜单候选"
 echo "  4. bj up                    # 登录"
+echo
+echo "可选：把 bj 挂成 MCP server（给 Cursor / Claude Desktop 等客户端用）"
+echo "  $BIN_DIR/bj-mcp              # 零第三方依赖，配置见仓库 MCP.md"

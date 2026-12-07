@@ -42,7 +42,7 @@ bj init          # 终端里输两次密码，不回显
 | 菜单序号会变 | 增删节点后序号平移，不同节点账号列表还不同 |
 | 空闲会断开 | 一段时间无操作自动踢 |
 
-`bj` 的处理：只记名字不记序号、登录前现算序号并缓存、切目标自动关旧会话、断线自动重连。
+`bj` 的处理：只记名字不记序号、登录前现算序号并缓存、切目标自动关旧会话、断线自动重连。会话僵死（ssh 已断但守护进程还在）会自动自毁并按 pid 兜底清理；远端正跑长任务时超时**不会**误判断线、不会杀掉作业。
 
 ## 已知限制
 
@@ -70,6 +70,18 @@ python bj doctor
 ```
 
 如实说明：`pty` 后端在 macOS 上用同一份 Python 代码验证通过，Windows 的 ConPTY 分支**未在真机验证**；`pty` 后端也不支持 `bj attach`。
+
+## MCP（可选）
+
+默认用法是 skill + `bj` 命令行。如果客户端是 Cursor / Claude Desktop 这类 bash 能力弱的工具，或需要多个客户端共用一条会话、统一审计，可以把 `bj` 挂成 MCP server：
+
+```bash
+./install.sh     # 会同时安装 ~/.local/bin/bj-mcp
+```
+
+`bj-mcp` 零第三方依赖，只用 Python 标准库。配置方法与 12 个工具见 [MCP.md](MCP.md)（面向 agent）；配置项模板是 [mcp.json.example](mcp.json.example)。
+
+注意：**首次配置仍然要用 skill 或手工完成**（`bj setup` / `bj init` / `bj probe`），MCP 不碰密码、也做不了「让用户从菜单里选名字」这类交互。MCP 只替换「执行命令」这一层。
 
 ## 为什么其他工具不行
 

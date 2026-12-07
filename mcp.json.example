@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "bj-bastion": {
+      "command": "<PYTHON_ABSOLUTE_PATH>",
+      "args": ["<REPO_ABSOLUTE_PATH>/bj_mcp.py"],
+      "env": {
+        "BJ_SCRIPT": "<REPO_ABSOLUTE_PATH>/bj"
+      }
+    }
+  }
+}

@@ -30,7 +30,7 @@ import threading
 import sys
 import time
 
-VERSION = "1.0.2"
+VERSION = "1.1.0"
 
 TMUX_BASE = ["tmux", "-L", "bjsock"]
 WIDTH, HEIGHT = 300, 60
@@ -200,6 +200,22 @@ class PtySession:
         else:
             os.write(self.master, data)
 
+    def dead(self):
+        """ssh 子进程是否已经退出。
+
+        只靠 _pump 读到 EOF 不够：pump 一结束就置 closed，但 daemon 主循环
+        若卡在 accept()，进程会一直活着、run file 和端口都不释放，变成
+        「alive=false 却仍占着堡垒机会话」的僵尸。这里直接查子进程状态。
+        """
+        if self.closed:
+            return True
+        try:
+            if self.kind == "win":
+                return not self.proc.isalive()
+            return self.proc.poll() is not None
+        except Exception:
+            return False
+
     def snapshot(self):
         with self.lock:
             raw = bytes(self.buf)
@@ -217,10 +233,50 @@ class PtySession:
             pass
 
 
+def _pid_alive(pid):
+    """跨平台判断进程是否还在（清理孤儿 daemon 用）"""
+    if not pid:
+        return False
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                           capture_output=True, text=True)
+        return str(pid) in (r.stdout or "")
+    try:
+        os.kill(pid, 0)
+        return True
+    except (OSError, ProcessLookupError):
+        return False
+
+
+def _kill_pid(pid):
+    """socket 不通时按 pid 兜底终止 daemon（含它派生的 ssh 进程组）"""
+    if not _pid_alive(pid):
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           capture_output=True)
+        else:
+            import signal
+            try:
+                os.killpg(os.getpgid(int(pid)), signal.SIGTERM)
+            except (OSError, ProcessLookupError, ValueError):
+                os.kill(int(pid), signal.SIGTERM)
+    except (OSError, ProcessLookupError, ValueError):
+        pass
+
+
 def _pty_call(ctx, req, timeout=30):
     info = json.load(open(_run_file(ctx.name), encoding="utf-8"))
     s = socket.create_connection(("127.0.0.1", info["port"]), timeout=timeout)
     try:
+        s.settimeout(timeout)
         s.sendall((json.dumps({**req, "t": info["token"]}) + "\n").encode())
         data = b""
         while True:
@@ -233,16 +289,24 @@ def _pty_call(ctx, req, timeout=30):
     return json.loads(data.decode() or "{}")
 
 
-def _pty_running(ctx):
+def _pty_alive_detail(ctx):
+    """返回 (是否可用, run_info)。alive 探针同时看 daemon 与 ssh 子进程状态。"""
     try:
         info = json.load(open(_run_file(ctx.name), encoding="utf-8"))
     except (OSError, ValueError):
-        return False
+        return False, {}
     try:
         r = _pty_call(ctx, {"op": "alive"}, timeout=4)
-        return bool(r.get("ok"))
-    except (OSError, ValueError):
-        return False
+    except (OSError, ValueError, KeyError):
+        return False, info
+    if not r.get("ok") or r.get("ssh_dead"):
+        return False, info
+    return True, info
+
+
+def _pty_running(ctx):
+    ok, _ = _pty_alive_detail(ctx)
+    return ok
 
 
 def _pty_send(ctx, text):
@@ -253,32 +317,68 @@ def _pty_snapshot(ctx):
     return _pty_call(ctx, {"op": "snapshot"}).get("data", "")
 
 
-def _pty_down(ctx):
+def _pty_down(ctx, wait=True):
+    """关闭 pty daemon 并确认它真的退出了，再删 run file。
+
+    旧实现发完 kill 就无条件 os.remove：daemon 若没响应（卡在 accept、
+    半死连接），进程还活着、ssh 还占着堡垒机会话，但 run file 没了，
+    之后再也找不到它 —— 这正是「会话僵死」的来源。
+    """
+    path = _run_file(ctx.name)
+    try:
+        info = json.load(open(path, encoding="utf-8"))
+    except (OSError, ValueError):
+        info = {}
+    pid = info.get("pid")
     try:
         _pty_call(ctx, {"op": "kill"}, timeout=5)
+    except (OSError, ValueError, KeyError):
+        pass
+    # socket 不通 / daemon 没自毁时，按 run file 里记的 pid 兜底
+    if wait:
+        deadline = time.time() + 3
+        while time.time() < deadline and _pid_alive(pid):
+            time.sleep(0.15)
+    _kill_pid(pid)
+    try:
+        # 只删属于自己的 run file；期间若有新 daemon 重建同名文件，不要误删
+        cur = json.load(open(path, encoding="utf-8"))
+        if pid and cur.get("pid") != pid and _pid_alive(cur.get("pid")):
+            return
     except (OSError, ValueError):
         pass
     try:
-        os.remove(_run_file(ctx.name))
+        os.remove(path)
     except OSError:
         pass
 
 
 def cmd__daemon(args):
-    """常驻进程：持有 pty，通过本地 socket 提供 send/snapshot"""
+    """常驻进程：持有 pty，通过本地 socket 提供 send/snapshot。
+
+    ssh 子进程一旦退出就主动收摊（删 run file、关端口）。否则会出现
+    「alive=false 但进程还在、端口还 LISTEN」的僵尸 daemon：它仍占着
+    堡垒机的唯一会话名额，而调用方因为拿不到响应会不断新建会话。
+    """
     ctx = Ctx(args.profile, allow_missing=True)
+    run_path = _run_file(ctx.name)
     argv = ["ssh", "-o", "StrictHostKeyChecking=accept-new", ctx.cfg.get("host", "")]
     sess = PtySession(argv)
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", 0))
     srv.listen(8)
+    srv.settimeout(0.5)          # accept 定期醒来检查 ssh 是否还活着
     token = secrets.token_hex(12)
-    json.dump({"port": srv.getsockname()[1], "token": token, "pid": os.getpid()},
-              open(_run_file(ctx.name), "w", encoding="utf-8"))
-    while True:
+    me = os.getpid()
+    json.dump({"port": srv.getsockname()[1], "token": token, "pid": me},
+              open(run_path, "w", encoding="utf-8"))
+
+    while not sess.dead():
         try:
             conn, _ = srv.accept()
+        except socket.timeout:
+            continue
         except OSError:
             break
         try:
@@ -300,23 +400,34 @@ def cmd__daemon(args):
             elif op == "snapshot":
                 conn.sendall(json.dumps({"ok": True, "data": sess.snapshot()}).encode())
             elif op == "alive":
-                conn.sendall(json.dumps({"ok": not sess.closed}).encode())
+                conn.sendall(json.dumps({
+                    "ok": not sess.dead(), "ssh_dead": sess.dead(),
+                    "pid": me,
+                }).encode())
             elif op == "kill":
                 conn.sendall(b'{"ok":true}')
-                sess.kill()
                 break
             else:
                 conn.sendall(b'{"ok":false}')
-        except (OSError, ValueError):
+        except (OSError, ValueError, socket.timeout):
             pass
         finally:
             try:
                 conn.close()
             except OSError:
                 pass
+
+    sess.kill()
     try:
-        os.remove(_run_file(ctx.name))
+        srv.close()
     except OSError:
+        pass
+    try:
+        # 只删自己的 run file；避免误删期间新建的同名会话文件
+        cur = json.load(open(run_path, encoding="utf-8"))
+        if cur.get("pid") == me:
+            os.remove(run_path)
+    except (OSError, ValueError):
         pass
 
 
@@ -441,8 +552,6 @@ def _up_pty(ctx, force=False, quiet=False, attempt=1, refresh_menu=False):
 
 def wait_shell_pty(ctx, timeout=75):
     for _ in range(int(timeout / 1.2)):
-        for tag in (None,):
-            pass
         probe = f"__BJRDY_{secrets.token_hex(3)}__"
         try:
             _pty_send(ctx, f"echo {probe}\r")
@@ -528,29 +637,102 @@ def wait_for(ctx, pattern, timeout=60, poll=0.25):
 
 # ---------------------------------------------------------------- 连接
 
-def is_alive(ctx):
+DISCONNECT_RE = re.compile(
+    r"Connection (?:closed|reset|timed out)|Operation timed out|"
+    r"No route to host|Network is unreachable|"
+    r"client_loop: send disconnect|Broken pipe|remote host has closed",
+    re.I,
+)
+MENU_STUCK_RE = re.compile(r"请选择(资产分类|目标资产|登录账号)")
+
+
+def session_state(ctx):
+    """返回 dead / ok / busy，把「会话僵死」和「远端正忙」分开。
+
+    dead —— 会话不存在、ssh 子进程已退出、屏幕尾部有断线特征、
+            或仍停在登录菜单（半死会话）→ 该重连
+    busy —— 会话在、ssh 还在，但注入的 ping 没回来 → 远端多半在跑长任务，
+            绝不能强杀重连
+    ok   —— ping 回来了，shell 可交互
+    """
     if not has_session(ctx):
-        return False
+        return "dead"
+    # 只看屏幕最后几行：pty 后端是累积缓冲，全文匹配会被历史输出里的
+    # "Connection closed" 之类字样误触发重连
+    try:
+        tail = "\n".join(pane(ctx).splitlines()[-12:])
+    except OSError:
+        return "dead"
+    if DISCONNECT_RE.search(tail) or MENU_STUCK_RE.search(tail):
+        return "dead"
     nonce = secrets.token_hex(3)
     try:
         send(ctx, f"echo __BJPING_{nonce}__")
-        return wait_for(ctx, rf"^[ \t]*__BJPING_{nonce}__[ \t]*$", timeout=4)
+        # 2s：比默认命令超时短，避免 ping 等太久把「正忙」误判成「空闲」
+        if wait_for(ctx, rf"^[ \t]*__BJPING_{nonce}__[ \t]*$", timeout=2):
+            return "ok"
+        return "busy" if has_session(ctx) else "dead"
     except BjError:
-        return False
+        return "dead"
+
+
+def is_alive(ctx):
+    return session_state(ctx) != "dead"
 
 
 def teardown(ctx):
-    if BACKEND == "pty":
-        _pty_down(ctx)
-        return
+    """断开当前目标：两种后端都清，避免切换 BJ_BACKEND 后留下孤儿会话"""
     subprocess.run(TMUX_BASE + ["kill-session", "-t", ctx.session], capture_output=True)
+    _pty_down(ctx)
+
+
+def _reap_orphans(ctx):
+    """扫 run 目录，按 pid 清掉无响应 / 已僵死的 daemon。
+
+    不依赖 socket 能否连上：run file 里记了 pid，进程还在就按 pid 终止。
+    这样即使 daemon 卡死、token 丢失、或后端从 pty 切成 tmux，也能收干净。
+    """
+    if not os.path.isdir(PTY_RUN_DIR):
+        return []
+    reaped = []
+    for fn in os.listdir(PTY_RUN_DIR):
+        if not fn.endswith(".json"):
+            continue
+        path = os.path.join(PTY_RUN_DIR, fn)
+        try:
+            info = json.load(open(path, encoding="utf-8"))
+        except (OSError, ValueError):
+            info = {}
+        pid = info.get("pid")
+        # 先给一次优雅自杀的机会（token 还有效时）
+        if info.get("token") and info.get("port"):
+            try:
+                s = socket.create_connection(("127.0.0.1", info["port"]), timeout=1)
+                s.settimeout(1)
+                s.sendall((json.dumps({"op": "kill", "t": info["token"]}) + "\n").encode())
+                s.close()
+            except (OSError, ValueError):
+                pass
+        deadline = time.time() + 1.5
+        while time.time() < deadline and _pid_alive(pid):
+            time.sleep(0.1)
+        _kill_pid(pid)
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        reaped.append(fn[:-5])
+    return reaped
 
 
 def close_others(ctx, quiet=True):
-    """堡垒机限制并发会话：切目标前必须关掉所有会话，两种后端都要清"""
+    """堡垒机限制并发会话：切目标前必须关掉所有会话，两种后端都要清。
+
+    注意不能跳过「同名 profile」的 pty run file：当前后端可能是 tmux，
+    而残留的是之前用 pty 后端起的同名会话，它同样占着唯一名额。
+    """
     killed = []
 
-    # tmux 后端的会话
     out = tmux("list-sessions", "-F", "#{session_name}")
     for s in (out or "").splitlines():
         s = s.strip()
@@ -558,47 +740,12 @@ def close_others(ctx, quiet=True):
             subprocess.run(TMUX_BASE + ["kill-session", "-t", s], capture_output=True)
             killed.append(s.replace("bjvpn-", ""))
 
-    # pty 后端的常驻进程
-    if os.path.isdir(PTY_RUN_DIR):
-        for fn in os.listdir(PTY_RUN_DIR):
-            if not fn.endswith(".json"):
-                continue
-            name = fn[:-5]
-            if name == ctx.name:
-                continue
-            info = None
-            try:
-                info = json.load(open(os.path.join(PTY_RUN_DIR, fn), encoding="utf-8"))
-            except (OSError, ValueError):
-                pass
-            if info:
-                try:
-                    s = socket.create_connection(("127.0.0.1", info["port"]), timeout=3)
-                    s.sendall((json.dumps({"op": "kill", "t": info["token"]}) + "\n").encode())
-                    s.close()
-                except (OSError, ValueError, KeyError):
-                    pass
-            try:
-                os.remove(os.path.join(PTY_RUN_DIR, fn))
-            except OSError:
-                pass
-            killed.append(name)
+    killed += _reap_orphans(ctx)
 
     if killed:
         time.sleep(1.5)
         if not quiet:
             print(f"（关闭其它会话：{', '.join(sorted(set(killed)))}）", file=sys.stderr)
-    return killed
-    killed = []
-    for s in (out or "").splitlines():
-        s = s.strip()
-        if s.startswith("bjvpn-") and s != ctx.session:
-            subprocess.run(TMUX_BASE + ["kill-session", "-t", s], capture_output=True)
-            killed.append(s.replace("bjvpn-", ""))
-    if killed:
-        time.sleep(1.2)
-        if not quiet:
-            print(f"（关闭其它目标的会话：{', '.join(killed)}）", file=sys.stderr)
     return killed
 
 
@@ -682,9 +829,56 @@ def up(ctx, force=False, quiet=False, attempt=1, refresh_menu=False):
     return True
 
 
+HEALTH_TTL = 30
+
+
+def _health_path(ctx):
+    return os.path.join(CONF_DIR, "cache", f"{ctx.name}.health")
+
+
+def _mark_healthy(ctx):
+    try:
+        p = _health_path(ctx)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(str(time.time()))
+    except OSError:
+        pass
+
+
+def _health_fresh(ctx):
+    try:
+        return time.time() - float(open(_health_path(ctx), encoding="utf-8").read().strip()) < HEALTH_TTL
+    except (OSError, ValueError):
+        return False
+
+
 def ensure(ctx):
+    """命令前体检：会话不存在立即重连；存在但半死（卡菜单/已断线）也重连。
+
+    带 30s TTL，避免每条命令都注入一次 ping 干扰远端。判定为 busy
+    （远端正跑长任务）时不重连，也不反复探测，直接放行让命令排队。
+    """
     if not has_session(ctx):
         up(ctx)
+        _mark_healthy(ctx)
+        return
+    if _health_fresh(ctx):
+        return
+    try:
+        tail = "\n".join(pane(ctx).splitlines()[-12:])
+    except OSError:
+        up(ctx, force=True, quiet=True)
+        _mark_healthy(ctx)
+        return
+    if DISCONNECT_RE.search(tail) or MENU_STUCK_RE.search(tail):
+        up(ctx, force=True, quiet=True)
+        _mark_healthy(ctx)
+        return
+    st = session_state(ctx)
+    if st == "dead":
+        up(ctx, force=True, quiet=True)
+    _mark_healthy(ctx)
 
 
 # ---------------------------------------------------------------- 执行
@@ -720,11 +914,24 @@ def sh(ctx, cmd, timeout=120, retry=True):
                 return rc, _clean_body(body, cmd)
         time.sleep(0.25)
 
-    if not is_alive(ctx):
+    st = session_state(ctx)
+    if st == "dead":
         if retry:
             up(ctx, force=True, quiet=True)
             return sh(ctx, cmd, timeout=timeout, retry=False)
-        raise BjError("隧道中断，已重连；请确认远端状态")
+        raise BjError("隧道中断，已重连一次仍未完成；请确认远端状态")
+    if st == "busy":
+        raise BjError(
+            f"命令 {timeout}s 未返回，但会话仍存活（远端可能在跑长任务或等待输入）: {cmd}\n"
+            "未自动重连，以免杀掉正在运行的作业。长任务请加大 --timeout，"
+            "或改用 nohup / qsub；确认卡死再执行 bj reconnect"
+        )
+    if st == "ok":
+        raise BjError(
+            f"命令 {timeout}s 未返回，但会话仍存活（命令可能还在跑，或输出未带结束标记）: {cmd}\n"
+            "未自动重连，会话与远端作业都保留。长任务请加大 --timeout，"
+            "或改用 nohup / qsub；确认卡死再执行 bj reconnect"
+        )
     raise BjError(f"命令 {timeout}s 未返回: {cmd}")
 
 
@@ -1430,13 +1637,30 @@ def cmd_status(ctx, args):
         pass
     if not has_session(ctx):
         print(f"[{ctx.name}] 未连接  ({ctx.cfg.get('label', '')})")
-        print(f"名字→序号缓存: menu={cached_menu}  就绪判定={mode}")
+        print(f"名字→序号缓存: menu={cached_menu}  就绪判定={mode}  健康=dead")
         return
-    alive = is_alive(ctx)
-    print(f"[{ctx.name}] {ctx.cfg.get('label', '')}  会话 {ctx.session}  存活: {'是' if alive else '否'}")
+    state = session_state(ctx)
+    label = {"ok": "存活", "busy": "远端忙（会话仍在，勿重连）",
+             "dead": "僵死（将自动重连）"}[state]
+    print(f"[{ctx.name}] {ctx.cfg.get('label', '')}  会话 {ctx.session}  健康: {label}")
     print(f"名字→序号缓存: menu={cached_menu}  就绪判定={mode}")
     print("--- pane 末尾 ---")
     print("\n".join(pane(ctx).splitlines()[-12:]))
+
+
+def cmd_health(ctx, args):
+    """机器可读的健康检查，供 MCP / 自动化调用"""
+    state = session_state(ctx) if has_session(ctx) else "dead"
+    out = {
+        "profile": ctx.name,
+        "backend": BACKEND,
+        "session": ctx.session,
+        "state": state,
+        "connected": state != "dead",
+        "label": ctx.cfg.get("label", ""),
+    }
+    print(json.dumps(out, ensure_ascii=False))
+    sys.exit(0 if args.strict is False or state != "dead" else 1)
 
 
 def main():
@@ -1474,6 +1698,8 @@ def main():
     pr.add_argument("--asset", help="已选定的目标资产名")
     sub.add_parser("down", help="断开")
     sub.add_parser("status", help="查看状态")
+    he = sub.add_parser("health", help="机器可读的健康检查（JSON，供 MCP/自动化）")
+    he.add_argument("--strict", action="store_true", help="僵死时以退出码 1 结束")
     sub.add_parser("attach", help="人工接管")
     sub.add_parser("reconnect", help="强制重连")
 
@@ -1549,9 +1775,12 @@ def main():
             print("已重连")
         elif args.cmd == "down":
             teardown(ctx)
+            _reap_orphans(ctx)
             print("已断开")
         elif args.cmd == "status":
             cmd_status(ctx, args)
+        elif args.cmd == "health":
+            cmd_health(ctx, args)
         elif args.cmd == "probe":
             cmd_probe(ctx, args)
         elif args.cmd == "init":
