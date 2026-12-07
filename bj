@@ -24,7 +24,9 @@ import re
 import secrets
 import shlex
 import shutil
+import socket
 import subprocess
+import threading
 import sys
 import time
 
@@ -41,6 +43,20 @@ RUN_DIR = "~/.bj_run"
 
 class BjError(Exception):
     pass
+
+
+class BjLocked(BjError):
+    """堡垒机因失败次数/并发把账号临时锁住，必须停止重试"""
+    pass
+
+
+LOCKED_RE = re.compile(r"account is locked|try again later|too many (login|failed)", re.I)
+
+
+def check_locked(text):
+    if text and LOCKED_RE.search(text):
+        raise BjLocked("堡垒机拒绝登录：账号被临时锁定（失败次数或并发触发）\n"
+                       "请等 5-15 分钟再试，期间不要反复重连")
 
 
 # ---------------------------------------------------------------- 配置
@@ -100,6 +116,344 @@ class Ctx:
         self.overrides = ov
 
 
+# ---------------------------------------------------------------- pty 后端
+# tmux 后端依赖 tmux 二进制（Windows 没有）。这里用 Python 自持伪终端，
+# 一个常驻小进程替代 tmux 的角色：POSIX 用 pty，Windows 用 ConPTY(pywinpty)。
+# 上层逻辑（simen 标记、菜单解析、文件传输）完全复用，只是换了传输层。
+
+PTY_RUN_DIR = os.path.join(CONF_DIR, "run")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][A-Z0-9]")
+BACKEND = os.environ.get("BJ_BACKEND") or ("pty" if sys.platform == "win32" else "tmux")
+
+
+def _run_file(name):
+    os.makedirs(PTY_RUN_DIR, exist_ok=True)
+    return os.path.join(PTY_RUN_DIR, f"{name}.json")
+
+
+class PtySession:
+    """持有一个 ssh 子进程的伪终端，累积输出到内存缓冲"""
+
+    def __init__(self, argv, env=None, cols=300, rows=60):
+        self.buf = bytearray()
+        self.lock = threading.Lock()
+        self.closed = False
+        self.kind = "win" if sys.platform == "win32" else "posix"
+        if self.kind == "win":
+            try:
+                from winpty import PtyProcess
+            except ImportError:
+                raise BjError("Windows 需要 pywinpty：pip install pywinpty")
+            self.proc = PtyProcess.spawn(argv, dimensions=(rows, cols),
+                                         env=env)
+        else:
+            import pty as _pty
+            import fcntl
+            import termios
+            import struct
+            master, slave = _pty.openpty()
+            fcntl.ioctl(slave, termios.TIOCSWINSZ,
+                        struct.pack("HHHH", rows, cols, 0, 0))
+
+            def _become_ctty_owner():
+                # ssh 用 readpassphrase 从 /dev/tty 读密码，子进程必须把
+                # pty 设为控制终端，否则密码提示会读不到输入
+                os.setsid()
+                try:
+                    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+                except OSError:
+                    pass
+
+            self.proc = subprocess.Popen(
+                argv, stdin=slave, stdout=slave, stderr=slave, env=env,
+                preexec_fn=_become_ctty_owner, close_fds=True)
+            os.close(slave)
+            self.master = master
+        threading.Thread(target=self._pump, daemon=True).start()
+
+    def _pump(self):
+        try:
+            while True:
+                if self.kind == "win":
+                    data = self.proc.read(4096)
+                    if not data:
+                        break
+                    chunk = data.encode("utf-8", "replace") if isinstance(data, str) else data
+                else:
+                    chunk = os.read(self.master, 4096)
+                    if not chunk:
+                        break
+                with self.lock:
+                    self.buf.extend(chunk)
+                    if len(self.buf) > 4_000_000:
+                        del self.buf[:len(self.buf) - 4_000_000]
+        except (OSError, EOFError):
+            pass
+        self.closed = True
+
+    def send(self, text):
+        data = text.encode("utf-8") if isinstance(text, str) else text
+        if self.kind == "win":
+            self.proc.write(data.decode("utf-8", "replace"))
+        else:
+            os.write(self.master, data)
+
+    def snapshot(self):
+        with self.lock:
+            raw = bytes(self.buf)
+        text = ANSI_RE.sub("", raw.decode("utf-8", "replace"))
+        # pty 输出是 \r\n；统一成 \n，否则 ^...$ 形式的正则会因为行尾的 \r 失配
+        return text.replace("\r\n", "\n").replace("\r", "\n")
+
+    def kill(self):
+        try:
+            if self.kind == "win":
+                self.proc.terminate()
+            else:
+                os.killpg(os.getpgid(self.proc.pid), 15)
+        except (OSError, ProcessLookupError):
+            pass
+
+
+def _pty_call(ctx, req, timeout=30):
+    info = json.load(open(_run_file(ctx.name), encoding="utf-8"))
+    s = socket.create_connection(("127.0.0.1", info["port"]), timeout=timeout)
+    try:
+        s.sendall((json.dumps({**req, "t": info["token"]}) + "\n").encode())
+        data = b""
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        s.close()
+    return json.loads(data.decode() or "{}")
+
+
+def _pty_running(ctx):
+    try:
+        info = json.load(open(_run_file(ctx.name), encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    try:
+        r = _pty_call(ctx, {"op": "alive"}, timeout=4)
+        return bool(r.get("ok"))
+    except (OSError, ValueError):
+        return False
+
+
+def _pty_send(ctx, text):
+    _pty_call(ctx, {"op": "send", "text": text})
+
+
+def _pty_snapshot(ctx):
+    return _pty_call(ctx, {"op": "snapshot"}).get("data", "")
+
+
+def _pty_down(ctx):
+    try:
+        _pty_call(ctx, {"op": "kill"}, timeout=5)
+    except (OSError, ValueError):
+        pass
+    try:
+        os.remove(_run_file(ctx.name))
+    except OSError:
+        pass
+
+
+def cmd__daemon(args):
+    """常驻进程：持有 pty，通过本地 socket 提供 send/snapshot"""
+    ctx = Ctx(args.profile, allow_missing=True)
+    argv = ["ssh", "-o", "StrictHostKeyChecking=accept-new", ctx.cfg.get("host", "")]
+    sess = PtySession(argv)
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    token = secrets.token_hex(12)
+    json.dump({"port": srv.getsockname()[1], "token": token, "pid": os.getpid()},
+              open(_run_file(ctx.name), "w", encoding="utf-8"))
+    while True:
+        try:
+            conn, _ = srv.accept()
+        except OSError:
+            break
+        try:
+            conn.settimeout(20)
+            data = b""
+            while b"\n" not in data:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+            req = json.loads(data.decode() or "{}")
+            if req.get("t") != token:
+                conn.sendall(b'{"ok":false}')
+                continue
+            op = req.get("op")
+            if op == "send":
+                sess.send(req.get("text", ""))
+                conn.sendall(b'{"ok":true}')
+            elif op == "snapshot":
+                conn.sendall(json.dumps({"ok": True, "data": sess.snapshot()}).encode())
+            elif op == "alive":
+                conn.sendall(json.dumps({"ok": not sess.closed}).encode())
+            elif op == "kill":
+                conn.sendall(b'{"ok":true}')
+                sess.kill()
+                break
+            else:
+                conn.sendall(b'{"ok":false}')
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+    try:
+        os.remove(_run_file(ctx.name))
+    except OSError:
+        pass
+
+
+def _parse_menu_items(text):
+    """从菜单文本里抽 {序号: 名称}，同名冲突时保留最后一次出现"""
+    items = {}
+    for line in text.splitlines():
+        m = re.match(r"^\s*(\d+):\s*(.+?)\s*$", line.replace("\r", ""))
+        if not m:
+            continue
+        name = re.sub(r"^\*[ \t]*", "", m.group(2).strip())
+        if name:
+            items[int(m.group(1))] = name
+    return items
+
+
+def _resolve_in(text, want):
+    items = _parse_menu_items(text)
+    for idx, name in items.items():
+        if name == want:
+            return idx
+    hits = [i for i, n in items.items() if want and want in n]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _pty_wait(ctx, needle, timeout=60, tail_only=6000):
+    """等累积流里出现 needle，返回该位置之后的文本"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not _pty_running(ctx):
+            return None
+        text = _pty_snapshot(ctx)
+        check_locked(text)
+        pos = text.rfind(needle)
+        if pos >= 0:
+            return text[max(0, pos - tail_only):]
+        time.sleep(0.3)
+    return None
+
+
+def _pty_login(ctx, picks, level_only=None):
+    """纯 Python 过菜单，替代 login.exp"""
+    pcmd = ctx.cfg.get("password_cmd", "")
+    pwfile = ctx.cfg.get("password_file", "")
+    if pcmd:
+        pw = subprocess.run(["sh", "-c", pcmd], capture_output=True, text=True).stdout.strip()
+    elif pwfile:
+        pw = open(os.path.expanduser(pwfile), encoding="utf-8").read().strip()
+    else:
+        raise BjError("没配密码来源，先跑 bj init")
+    if not pw:
+        raise BjError(f"取不到密码：`{pcmd or pwfile}` 没有输出。"
+                      "后台进程可能没有 Keychain 访问权限，跑 bj init 重存一次")
+
+    if _pty_wait(ctx, "assword:", 60) is None:
+        raise BjError("没等到密码提示；当前缓冲:\n" + _pty_snapshot(ctx)[-400:])
+    # readpassphrase 会先用 TCSAFLUSH 切换终端模式，过早写入会被冲掉
+    time.sleep(1.2)
+    _pty_send(ctx, pw + "\r")
+
+    prompts = ["请选择资产分类", "请选择目标资产", "请选择登录账号"]
+    for i, prompt in enumerate(prompts):
+        text = _pty_wait(ctx, prompt, 60)
+        if text is None:
+            raise BjError(f"没等到「{prompt}」")
+        items = _parse_menu_items(text)
+        if not items:
+            raise BjError(f"「{prompt}」后面没解析到候选")
+        if level_only == i:
+            return items
+        want = picks[i] if i < len(picks) else None
+        if want is None:
+            raise BjError(f"「{prompt}」需要选择，但配置为空")
+        if str(want).isdigit() and str(want) not in [str(k) for k in items]:
+            pick = None
+        else:
+            pick = _resolve_in(text, str(want)) if not str(want).isdigit() else int(want)
+        if pick is None:
+            cands = "; ".join(f"{k}={v}" for k, v in sorted(items.items()))
+            raise BjError(f"「{prompt}」没匹配到「{want}」，候选: {cands}")
+        _pty_send(ctx, f"{pick}\r")
+    return None
+
+
+def _up_pty(ctx, force=False, quiet=False, attempt=1, refresh_menu=False):
+    if not force and _pty_running(ctx):
+        return False
+    _pty_down(ctx)
+    close_others(ctx, quiet=quiet)
+    menu = resolve_menu(ctx, refresh=refresh_menu)
+    picks = menu.split(",") if menu else []
+
+    daemon_args = [sys.executable, os.path.abspath(__file__), "_daemon",
+                   "--profile", ctx.name]
+    log_path = os.path.join(PTY_RUN_DIR, f"{ctx.name}.log")
+    log = open(log_path, "ab")
+    kw = {} if sys.platform == "win32" else {"start_new_session": True}
+    if sys.platform == "win32":
+        kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    subprocess.Popen(daemon_args, stdout=log, stderr=log, stdin=subprocess.DEVNULL, **kw)
+    for _ in range(50):
+        if os.path.exists(_run_file(ctx.name)):
+            break
+        time.sleep(0.1)
+    else:
+        raise BjError("pty 会话进程没有起来")
+
+    _pty_login(ctx, picks)
+    if not wait_shell_pty(ctx):
+        tail = _pty_snapshot(ctx)[-600:]
+        _pty_down(ctx)
+        check_locked(tail)
+        if attempt < 3:
+            time.sleep(3 * attempt)
+            return _up_pty(ctx, force=True, quiet=quiet, attempt=attempt + 1)
+        raise BjError(f"[{ctx.name}] 登录未完成:\n{tail}")
+    _note_ready_mode(ctx, "marker")
+    if not quiet:
+        print(f"已连接 [{ctx.name}]（pty 后端）", file=sys.stderr)
+    return True
+
+
+def wait_shell_pty(ctx, timeout=75):
+    for _ in range(int(timeout / 1.2)):
+        for tag in (None,):
+            pass
+        probe = f"__BJRDY_{secrets.token_hex(3)}__"
+        try:
+            _pty_send(ctx, f"echo {probe}\r")
+        except (OSError, ValueError):
+            return False
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if probe in _pty_snapshot(ctx):
+                return True
+            time.sleep(0.25)
+    return False
+
+
 # ---------------------------------------------------------------- tmux 基础
 
 def tmux(*args, check=False):
@@ -110,12 +464,16 @@ def tmux(*args, check=False):
 
 
 def has_session(ctx):
+    if BACKEND == "pty":
+        return _pty_running(ctx)
     return subprocess.run(
         TMUX_BASE + ["has-session", "-t", ctx.session], capture_output=True
     ).returncode == 0
 
 
 def pane(ctx, hist=HISTORY):
+    if BACKEND == "pty":
+        return _pty_snapshot(ctx)
     return tmux("capture-pane", "-p", "-t", ctx.target, "-S", f"-{hist}")
 
 
@@ -144,6 +502,10 @@ def _clean_body(body, cmd):
 
 
 def send(ctx, text, delay=0.06):
+    if BACKEND == "pty":
+        _pty_send(ctx, text + "\r")
+        time.sleep(delay)
+        return
     tmux("send-keys", "-t", ctx.target, "-l", "--", text, check=True)
     time.sleep(delay)
     tmux("send-keys", "-t", ctx.target, "Enter", check=True)
@@ -176,12 +538,55 @@ def is_alive(ctx):
 
 
 def teardown(ctx):
+    if BACKEND == "pty":
+        _pty_down(ctx)
+        return
     subprocess.run(TMUX_BASE + ["kill-session", "-t", ctx.session], capture_output=True)
 
 
 def close_others(ctx, quiet=True):
-    """堡垒机限制并发会话：切目标前必须先关掉别的 bjvpn-* 会话"""
+    """堡垒机限制并发会话：切目标前必须关掉所有会话，两种后端都要清"""
+    killed = []
+
+    # tmux 后端的会话
     out = tmux("list-sessions", "-F", "#{session_name}")
+    for s in (out or "").splitlines():
+        s = s.strip()
+        if s.startswith("bjvpn-"):
+            subprocess.run(TMUX_BASE + ["kill-session", "-t", s], capture_output=True)
+            killed.append(s.replace("bjvpn-", ""))
+
+    # pty 后端的常驻进程
+    if os.path.isdir(PTY_RUN_DIR):
+        for fn in os.listdir(PTY_RUN_DIR):
+            if not fn.endswith(".json"):
+                continue
+            name = fn[:-5]
+            if name == ctx.name:
+                continue
+            info = None
+            try:
+                info = json.load(open(os.path.join(PTY_RUN_DIR, fn), encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
+            if info:
+                try:
+                    s = socket.create_connection(("127.0.0.1", info["port"]), timeout=3)
+                    s.sendall((json.dumps({"op": "kill", "t": info["token"]}) + "\n").encode())
+                    s.close()
+                except (OSError, ValueError, KeyError):
+                    pass
+            try:
+                os.remove(os.path.join(PTY_RUN_DIR, fn))
+            except OSError:
+                pass
+            killed.append(name)
+
+    if killed:
+        time.sleep(1.5)
+        if not quiet:
+            print(f"（关闭其它会话：{', '.join(sorted(set(killed)))}）", file=sys.stderr)
+    return killed
     killed = []
     for s in (out or "").splitlines():
         s = s.strip()
@@ -233,6 +638,9 @@ def _note_ready_mode(ctx, mode):
 
 
 def up(ctx, force=False, quiet=False, attempt=1, refresh_menu=False):
+    if BACKEND == "pty":
+        return _up_pty(ctx, force=force, quiet=quiet, attempt=attempt,
+                       refresh_menu=refresh_menu)
     if not force and is_alive(ctx):
         return False
     if has_session(ctx):
@@ -260,6 +668,7 @@ def up(ctx, force=False, quiet=False, attempt=1, refresh_menu=False):
     if not mode:
         tail = "\n".join(pane(ctx).splitlines()[-10:])
         teardown(ctx)
+        check_locked(tail)
         if attempt < 3:
             # 堡垒机对并发会话有释放延迟，退避后重试
             time.sleep(4 * attempt)
@@ -377,9 +786,7 @@ def _push_once(ctx, data, remote):
     # 等 bash 的 PS2 提示符（>）出现，确认已进入 heredoc 输入态
     time.sleep(0.45)
     for ln in lines:
-        tmux("send-keys", "-t", ctx.target, "-l", "--", ln, check=True)
-        tmux("send-keys", "-t", ctx.target, "Enter", check=True)
-        time.sleep(0.022)
+        send(ctx, ln, delay=0.022)
     time.sleep(0.15)
     send(ctx, eof)
     sh_ok(
@@ -650,14 +1057,27 @@ def cmd_doctor(ctx, args):
     plat = sys.platform
     print(f"平台: {plat}" + ("（WSL）" if _is_wsl() else ""))
 
+    ok = True
     if plat == "win32":
-        print("\n原生 Windows 跑不了 bj：它依赖 tmux 和 expect，Windows 两者都没有。")
-        print("请改用 WSL2：")
-        print("  wsl --install -d Ubuntu")
-        print("  # 进入 WSL 后：")
-        print("  sudo apt update && sudo apt install -y tmux expect python3")
-        print("  git clone git@github.com:<you>/bj-bastion.git && cd bj-bastion && ./install.sh")
-        print("\n配置与凭据都放在 WSL 自己的 $HOME 里，和 Windows 互不干扰。")
+        print("\nWindows 原生：使用 pty 后端（ConPTY），不需要 WSL")
+        try:
+            import winpty  # noqa: F401
+            print("  pywinpty  OK")
+        except ImportError:
+            print("  pywinpty  缺失  pip install pywinpty")
+            ok = False
+        if not shutil.which("ssh"):
+            print("  ssh       缺失  Windows 设置里安装「OpenSSH 客户端」")
+            ok = False
+        else:
+            print(f"  ssh       OK   {shutil.which('ssh')}")
+        print(f"  python3   OK   {sys.executable}")
+        if not ctx.cfg.get("class") and not ctx.cfg.get("menu"):
+            print("  目标菜单   缺失  跑 bj probe 0 → bj setup 之后填名字")
+            ok = False
+        print("\n结论: " + ("环境就绪" if ok else "按上面提示补齐后重跑 bj doctor"))
+        print("说明：pty 后端在 macOS 上验证通过；Windows 的 ConPTY 路径按 pywinpty 接口实现，")
+        print("      若遇到问题可改用 WSL2 + tmux 后端（更成熟），或设 BJ_BACKEND=tmux 排查。")
         return
 
     ok = True
@@ -923,7 +1343,7 @@ def cmd_mon(ctx, args):
     try:
         while True:
             rc, out = sh(ctx, args.command, timeout=max(30, args.interval * 5))
-            os.system("clear")
+            os.system("cls" if sys.platform == "win32" else "clear")
             print(f"[{ctx.name}] {args.command}    每 {args.interval}s    Ctrl-C 退出\n")
             print(out or "(无输出)")
             print(f"\n[rc={rc}]  {time.strftime('%H:%M:%S')}")
@@ -933,6 +1353,8 @@ def cmd_mon(ctx, args):
 
 
 def cmd_attach(ctx, args):
+    if BACKEND == "pty":
+        raise BjError("pty 后端不支持 attach；请用 tmux 后端（BJ_BACKEND=tmux）或直接用 ssh 客户端")
     ensure(ctx)
     print("接管中，退出用 Ctrl-b d", file=sys.stderr)
     subprocess.run(TMUX_BASE + ["attach", "-t", ctx.session])
@@ -967,6 +1389,9 @@ def main():
     sub.add_parser("list", help="列出目标")
 
     sub.add_parser("doctor", help="检查环境依赖并按平台给建议")
+
+    dm = sub.add_parser("_daemon")
+    dm.add_argument("--profile", default="default")
 
     st = sub.add_parser("setup", help="写入 ssh 别名与配置（首次引导用，非交互）")
     st.add_argument("--host", required=True, help="ssh 别名，如 bastion")
@@ -1043,6 +1468,10 @@ def main():
         return
 
     ensure_config()
+
+    if args.cmd == "_daemon":
+        cmd__daemon(args)
+        return
 
     if args.cmd == "list":
         for name, cfg in load_profiles().items():

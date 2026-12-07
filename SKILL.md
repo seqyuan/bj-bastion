@@ -21,8 +21,10 @@ description: 通过交互式菜单堡垒机在本机操作集群。用户提到�
 bj doctor
 ```
 
-- 输出 `平台: win32`：告诉用户需要 WSL2，给 `wsl --install -d Ubuntu`，然后 `sudo apt install -y tmux expect python3`，在 WSL 里重新 clone 并 `./install.sh`。停在这里，不要在原生 Windows 上继续。
-- 输出 `平台: linux（WSL）` 或 `darwin`：继续。
+- `平台: win32`：Windows 原生走 pty 后端（ConPTY），需要 `pip install pywinpty`；缺什么 `doctor` 会直接说。如果 pywinpty 装不上，退到 WSL2 + tmux。
+- `平台: darwin` / `linux`：默认 tmux 后端，缺 tmux 或 expect 时 `doctor` 会给出安装命令。
+
+后端可用 `BJ_BACKEND=pty|tmux` 强制指定，两者可混用。`pty` 后端不支持 `bj attach`。
 
 **第 1 步：一次问齐连接信息**
 

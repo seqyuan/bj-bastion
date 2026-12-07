@@ -27,32 +27,38 @@
 
 ## 平台支持
 
-| 平台 | 状态 | 密码来源 |
+`bj` 有两个可切换的后端，干的同一件事：持有一个持久 pty、替人在菜单里按键。
+
+| 后端 | 依赖 | 适用 |
 |---|---|---|
-| macOS | 完整支持 | Keychain（`security`） |
-| Linux | 完整支持 | `secret-tool` / `pass` / 600 权限文件 |
-| Windows + WSL2 | 完整支持 | 任一 Linux 方案（推荐 `secret-tool` 或 600 文件） |
-| Windows 原生 | 不支持 | 没有 tmux 和 expect，不做 ConPTY 重写 |
+| `tmux` | tmux + expect 二进制 | macOS / Linux / WSL2（默认，最成熟） |
+| `pty` | 纯 Python；Windows 需 `pywinpty` | 无 tmux 的环境；Windows 原生（默认） |
+
+用 `BJ_BACKEND=pty` 或 `BJ_BACKEND=tmux` 强制指定。两者可以混用，切目标时会自动关掉另一后端的会话。
+
+| 平台 | 状态 | 说明 |
+|---|---|---|
+| macOS | 完整支持 | 默认 tmux 后端；密码走 Keychain |
+| Linux | 完整支持 | 默认 tmux 后端；密码走 `secret-tool` / `pass` / 600 文件 |
+| Windows 原生 | 支持（pty 后端） | 需要 `pip install pywinpty`，Windows 10 1809+ 自带 ConPTY |
+| Windows + WSL2 | 支持（tmux 后端） | 更成熟，推荐给重度使用 |
 
 ### Windows 用户
 
-`bj` 的核心是 tmux + expect，这两个在原生 Windows 上都没有，所以必须走 WSL2：
+不需要 WSL。装好 Python 后：
 
 ```powershell
-wsl --install -d Ubuntu
-```
-
-进入 WSL 后：
-
-```bash
-sudo apt update && sudo apt install -y tmux expect python3 git
+pip install pywinpty
 git clone git@github.com:seqyuan/bj-bastion.git
-cd bj-bastion && ./install.sh
+cd bj-bastion
+python bj doctor
 ```
 
-WSL 有自己的 `$HOME`，配置、密钥、缓存都放在里面，与 Windows 互不干扰。要访问 Windows 盘符用 `/mnt/c/...`。终端推荐 Windows Terminal，tmux 的全屏程序显示正常。
+原生 Windows 下自动走 pty 后端（ConPTY），配置和凭据放在 `%USERPROFILE%\.bj\`。密码用 `password_file`（600 等效）或自备读取命令填进 `password_cmd`。
 
-先跑 `bj doctor`，它会在原生 Windows 上直接告诉你该怎么装，在 WSL 里则列出缺哪个依赖。
+`pty` 后端在 macOS 上用同一份 Python 代码跑通（`pty.openpty` 与 `winpty.PtyProcess` 接口对应）；Windows 的 ConPTY 分支按 pywinpty 接口实现，未在真机验证。遇到问题可切到 WSL2 + tmux 后端。
+
+精度损失一处要说清：`pty` 后端不支持 `bj attach`（没有 tmux 那样的多客户端接管），全屏交互程序请在 tmux 后端或本地终端里用。
 
 ## 安装
 
