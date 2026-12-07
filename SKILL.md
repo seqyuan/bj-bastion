@@ -9,6 +9,89 @@ description: 通过交互式菜单堡垒机在本机操作集群。用户提到�
 
 `bj` 用 tmux 持有一个持久 pty、expect 过菜单、`send-keys` 注入命令、`capture-pane` 取回输出，是当前唯一能无人化的通路。
 
+## 首次使用：主动引导，不要让用户去读文档
+
+判断依据：`bj doctor` 报缺失项，或 `bj list` 为空，或用户说"连不上/没配过"。
+
+**不要一次性追问一串问题，也不要用户自己编辑配置文件。** 按这个顺序走：
+
+**第 0 步：先看平台**
+
+```bash
+bj doctor
+```
+
+- 输出 `平台: win32`：告诉用户需要 WSL2，给 `wsl --install -d Ubuntu`，然后 `sudo apt install -y tmux expect python3`，在 WSL 里重新 clone 并 `./install.sh`。停在这里，不要在原生 Windows 上继续。
+- 输出 `平台: linux（WSL）` 或 `darwin`：继续。
+
+**第 1 步：一次问齐连接信息**
+
+用 AskUserQuestion 一次收集，不要分多轮：
+
+- 堡垒机地址（IP 或域名）
+- 端口（默认 22）
+- 堡垒机登录账号（域账号，不是目标机账号）
+- 本地 ssh 别名（默认 `bastion`）
+
+然后：
+
+```bash
+bj setup --host bastion --hostname <地址> --port <端口> --user <账号>
+```
+
+它会写入 `~/.ssh/config` 和 `~/.bj/config`，幂等，重复执行不会重复写。
+
+**第 2 步：密码交给用户自己**
+
+明确告诉用户：**请不要把密码发给我**，在终端里执行，输入过程不回显。
+
+```bash
+bj init
+```
+
+这一步写入系统凭据库。如果用户已经在终端跑了，就不用再问。
+
+**第 3 步：三级菜单，逐级让用户选**
+
+```bash
+bj probe 0
+```
+
+返回 JSON，把 `items[].name` 交给 AskUserQuestion 让用户选，记下选中的**名字**。然后：
+
+```bash
+bj probe 1 --class '<第1级名字>'
+bj probe 2 --class '<第1级名字>' --asset '<第2级名字>'
+```
+
+每级都用 AskUserQuestion 选，**只记名字，绝不记序号**。如果候选太多（比如十几个账号），可以按用户已知的用途缩小（例如"跑流程用哪个账号"）。
+
+**第 4 步：落盘**
+
+把三项名字写进 `~/.bj/config` 的对应段；如果这是某个项目专用，写进项目根的 `AGENTS.md`：
+
+```markdown
+## 集群
+- profile: default
+- asset: <第2级名字>
+- account: <第3级名字>
+- path: <该项目的远端目录>
+```
+
+**第 5 步：验证**
+
+```bash
+bj doctor                       # 应显示"环境就绪"
+bj sh 'hostname; whoami'        # 能返回即完成
+```
+
+### 反模式
+
+- ❌ 问用户"你的堡垒机菜单序号是多少"
+- ❌ 让用户粘贴 `~/.bj/config` 让他自己改
+- ❌ 索要密码，或让用户把密码打在对话里
+- ❌ 只问地址就 `bj up`，失败后再一轮轮补信息
+
 ## 开始之前
 
 ```bash

@@ -25,6 +25,35 @@
 - **文件传输可靠**：base64 分块 + md5 校验 + 失败自动重试
 - **多目标 / 项目级配置**：同一堡垒机上的多个节点，按项目切换，项目目录跟着走
 
+## 平台支持
+
+| 平台 | 状态 | 密码来源 |
+|---|---|---|
+| macOS | 完整支持 | Keychain（`security`） |
+| Linux | 完整支持 | `secret-tool` / `pass` / 600 权限文件 |
+| Windows + WSL2 | 完整支持 | 任一 Linux 方案（推荐 `secret-tool` 或 600 文件） |
+| Windows 原生 | 不支持 | 没有 tmux 和 expect，不做 ConPTY 重写 |
+
+### Windows 用户
+
+`bj` 的核心是 tmux + expect，这两个在原生 Windows 上都没有，所以必须走 WSL2：
+
+```powershell
+wsl --install -d Ubuntu
+```
+
+进入 WSL 后：
+
+```bash
+sudo apt update && sudo apt install -y tmux expect python3 git
+git clone git@github.com:seqyuan/bj-bastion.git
+cd bj-bastion && ./install.sh
+```
+
+WSL 有自己的 `$HOME`，配置、密钥、缓存都放在里面，与 Windows 互不干扰。要访问 Windows 盘符用 `/mnt/c/...`。终端推荐 Windows Terminal，tmux 的全屏程序显示正常。
+
+先跑 `bj doctor`，它会在原生 Windows 上直接告诉你该怎么装，在 WSL 里则列出缺哪个依赖。
+
 ## 安装
 
 ```bash
@@ -44,16 +73,23 @@ Host bastion
     User your_domain_account
 ```
 
-## 快速开始
+## 首次使用
+
+不用手写配置文件，一条命令搞定（`bj setup` 会写入 `~/.ssh/config` 和 `~/.bj/config`，已存在则跳过）：
 
 ```bash
-bj init                      # 交互输入密码（不回显），存入 Keychain
-bj probe 0                   # 看第一级菜单候选
-bj probe 1 --class '示例-资产分类'
-bj probe 2 --class '示例-资产分类' --asset '10.0.0.10'
+bj setup --host bastion --hostname 203.0.113.9 --port 22 --user your_domain_account
+bj init                      # 终端里输密码（不回显），存入 Keychain
+bj doctor                    # 确认依赖和配置都齐了
 ```
 
-把探测到的**名字**填进 `~/.bj/config`，然后：
+然后探测堡垒机的三级菜单，把候选里的**名字**填进 `~/.bj/config`：
+
+```bash
+bj probe 0                                              # 资产分类
+bj probe 1 --class '示例-资产分类'                        # 目标节点
+bj probe 2 --class '示例-资产分类' --asset '10.0.0.10'    # 登录账号
+```
 
 ```bash
 bj up

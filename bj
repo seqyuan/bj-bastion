@@ -23,6 +23,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -44,10 +45,12 @@ class BjError(Exception):
 
 # ---------------------------------------------------------------- 配置
 
-def load_profiles():
+def load_profiles(required=True):
     cp = configparser.ConfigParser()
     if not cp.read(CONF_FILE, encoding="utf-8"):
-        raise BjError(f"读不到配置: {CONF_FILE}")
+        if required:
+            raise BjError(f"读不到配置: {CONF_FILE}")
+        return {}
     return {s: dict(cp.items(s)) for s in cp.sections()}
 
 
@@ -72,12 +75,20 @@ def project_overrides():
 
 
 class Ctx:
-    def __init__(self, name=None):
-        profiles = load_profiles()
+    def __init__(self, name=None, allow_missing=False):
+        profiles = load_profiles(required=not allow_missing)
         ov = project_overrides()
         name = name or ov.get("profile") or os.environ.get("BJ_PROFILE") or "default"
         if name not in profiles:
-            raise BjError(f"没有这个目标: {name}（可用: {', '.join(profiles)}）")
+            if not allow_missing:
+                raise BjError(f"没有这个目标: {name}（可用: {', '.join(profiles) or '无，先跑 bj setup'}）")
+            self.name = name or "default"
+            self.cfg = {}
+            self.session = f"bjvpn-{self.name}"
+            self.target = f"{self.session}:main"
+            self.path = "~/"
+            self.overrides = {}
+            return
         self.name = name
         self.cfg = dict(profiles[name])
         for k in ("class", "asset", "account", "path", "addr", "label"):
@@ -408,8 +419,8 @@ def pick_editor():
     e = os.environ.get("BJ_EDITOR") or os.environ.get("EDITOR")
     if e:
         return e
-    for c in ("code -w", "subl -w", "vim"):
-        if subprocess.run(["which", c.split()[0]], capture_output=True).returncode == 0:
+    for c in ("code -w", "subl -w", "vim", "notepad"):
+        if shutil.which(c.split()[0]):
             return c
     return "vim"
 
@@ -610,9 +621,148 @@ def cmd_init(ctx, args):
             raise BjError("写入后校验不一致")
         print(f"已存入 macOS Keychain（service={svc}, account={acct}）")
         print(f"配置里写：password_cmd = security find-generic-password -w -s {svc} -a {acct}")
+    elif shutil.which("secret-tool"):
+        # 密码走 stdin，不进 argv
+        r = subprocess.run(
+            ["secret-tool", "store", "--label", f"{svc} {acct}",
+             "service", svc, "account", acct],
+            input=pw + "\n", text=True, capture_output=True)
+        if r.returncode != 0:
+            raise BjError(f"写入 secret-tool 失败: {r.stderr.strip()}")
+        print(f"已存入系统密钥环（service={svc}, account={acct}）")
+        print(f"配置里写：password_cmd = secret-tool lookup service {svc} account {acct}")
     else:
-        print("当前系统不是 macOS，请改用密码文件（chmod 600）或自备 secret 工具，"
-              "把读取命令填进 password_cmd")
+        print("没找到可用的系统凭据库（macOS 用 security，Linux 装 libsecret 后有 secret-tool）。")
+        print("备选：把密码写进权限 600 的文件，配置用 password_file 指向它：")
+        print(f"  printf '%s' '密码' > ~/.bj/secret && chmod 600 ~/.bj/secret")
+
+
+def _is_wsl():
+    try:
+        with open("/proc/version") as f:
+            return "microsoft" in f.read().lower()
+    except OSError:
+        return False
+
+
+def cmd_doctor(ctx, args):
+    """检查运行环境，按平台给出针对性建议"""
+    plat = sys.platform
+    print(f"平台: {plat}" + ("（WSL）" if _is_wsl() else ""))
+
+    if plat == "win32":
+        print("\n原生 Windows 跑不了 bj：它依赖 tmux 和 expect，Windows 两者都没有。")
+        print("请改用 WSL2：")
+        print("  wsl --install -d Ubuntu")
+        print("  # 进入 WSL 后：")
+        print("  sudo apt update && sudo apt install -y tmux expect python3")
+        print("  git clone git@github.com:<you>/bj-bastion.git && cd bj-bastion && ./install.sh")
+        print("\n配置与凭据都放在 WSL 自己的 $HOME 里，和 Windows 互不干扰。")
+        return
+
+    ok = True
+    for name, hint in (("tmux", "apt install tmux"), ("expect", "apt install expect")):
+        path = shutil.which(name)
+        mark = "OK " if path else "缺失"
+        print(f"  {name:8s} {mark}  {path or hint}")
+        ok = ok and bool(path)
+    print(f"  python3  OK   {sys.executable}")
+
+    # 密码来源
+    src = "未配置"
+    have = True
+    if ctx.cfg.get("password_cmd"):
+        src = "password_cmd"
+        if plat == "darwin":
+            have = bool(shutil.which("security"))
+        else:
+            have = bool(shutil.which("secret-tool") or shutil.which("pass") or True)
+    elif ctx.cfg.get("password_file"):
+        src = "password_file"
+        pf = os.path.expanduser(ctx.cfg["password_file"])
+        if not os.path.exists(pf):
+            have = False
+            src = f"password_file（文件不存在: {pf}）"
+        elif os.stat(pf).st_mode & 0o077:
+            print(f"  {'密码文件':8s} 警告  权限过于开放，建议 chmod 600 {pf}")
+    print(f"  {'密码来源':8s} {'OK ' if have else '缺失'}  {src}")
+
+    # 目标
+    if ctx.cfg.get("class") or ctx.cfg.get("menu"):
+        print(f"  {'目标菜单':8s} OK   class={ctx.cfg.get('class') or '(序号模式)'} "
+              f"asset={ctx.cfg.get('asset') or '-'} account={ctx.cfg.get('account') or '(未选)'}")
+    else:
+        print(f"  {'目标菜单':8s} 缺失  跑 bj probe 0 取候选，填进配置")
+        ok = False
+
+    # ssh 别名
+    host = ctx.cfg.get("host")
+    if host:
+        r = subprocess.run(["ssh", "-G", host], capture_output=True, text=True)
+        if r.returncode == 0:
+            hn = re.search(r"^hostname (.+)$", r.stdout, re.M)
+            print(f"  {'ssh 别名':8s} OK   {host} -> {hn.group(1) if hn else '?'}")
+        else:
+            print(f"  {'ssh 别名':8s} 缺失   ~/.ssh/config 里没有 {host}")
+            ok = False
+
+    print("\n结论: " + ("环境就绪" if ok else "有缺失项，按上面提示补齐"))
+    if not have:
+        print("密码：bj init 交互输入（不回显）")
+
+
+def ensure_config():
+    """配置文件缺失时创建最小模板，让首次使用的命令都能跑起来"""
+    if os.path.exists(CONF_FILE):
+        return
+    os.makedirs(CONF_DIR, exist_ok=True)
+    with open(CONF_FILE, "w", encoding="utf-8") as f:
+        f.write("# bj 配置；字段含义见仓库里的 config.example\n"
+                "# 首次使用跑：bj setup --host <别名> --hostname <地址> --user <账号>\n")
+    os.chmod(CONF_FILE, 0o600)
+
+
+def cmd_setup(args):
+    """非交互写入 ssh 别名与本工具配置，供自动化/首次引导使用"""
+    host = args.host
+    hostname = args.hostname
+    port = args.port
+    user = args.user
+    profile = args.profile or "default"
+
+    sshcfg = os.path.expanduser("~/.ssh/config")
+    os.makedirs(os.path.dirname(sshcfg), exist_ok=True)
+    existing = ""
+    if os.path.exists(sshcfg):
+        existing = open(sshcfg, encoding="utf-8").read()
+    if re.search(rf"^\s*Host\s+{re.escape(host)}\s*$", existing, re.M | re.I):
+        print(f"~/.ssh/config 已存在 Host {host}，跳过")
+    else:
+        block = f"\nHost {host}\n    Hostname {hostname}\n    Port {port}\n    User {user}\n"
+        with open(sshcfg, "a", encoding="utf-8") as f:
+            f.write(block)
+        os.chmod(sshcfg, 0o600)
+        print(f"已写入 ~/.ssh/config: Host {host} -> {user}@{hostname}:{port}")
+
+    ensure_config()
+    text = open(CONF_FILE, encoding="utf-8").read()
+    if re.search(rf"^\[{re.escape(profile)}\]\s*$", text, re.M):
+        print(f"~/.bj/config 已存在 [{profile}]，未改动")
+    else:
+        pw_cmd = (f"secret-tool lookup service bj-bastion account {profile}"
+                  if sys.platform != "darwin"
+                  else f"security find-generic-password -w -s bj-bastion -a {profile}")
+        block = (f"\n[{profile}]\nhost = {host}\n"
+                 f"password_cmd = {pw_cmd}\n"
+                 f"class =\nasset =\naccount =\npath = ~/\nlabel = {args.label or profile}\n")
+        with open(CONF_FILE, "a", encoding="utf-8") as f:
+            f.write(block)
+        os.chmod(CONF_FILE, 0o600)
+        print(f"已写入 ~/.bj/config: [{profile}]")
+
+    print("\n接下来：")
+    print(f"  bj init -p {profile}        # 终端里输密码，不回显")
+    print(f"  bj probe 0                  # 取第一级菜单候选")
 
 
 def cmd_serve(ctx, args):
@@ -703,6 +853,16 @@ def main():
 
     sub.add_parser("list", help="列出目标")
 
+    sub.add_parser("doctor", help="检查环境依赖并按平台给建议")
+
+    st = sub.add_parser("setup", help="写入 ssh 别名与配置（首次引导用，非交互）")
+    st.add_argument("--host", required=True, help="ssh 别名，如 bastion")
+    st.add_argument("--hostname", required=True, help="堡垒机地址或域名")
+    st.add_argument("--port", default="22")
+    st.add_argument("--user", required=True, help="堡垒机登录用账号")
+    st.add_argument("--profile", help="目标名，默认取 -p")
+    st.add_argument("--label")
+
     ini = sub.add_parser("init", help="把登录密码存入系统凭据库（不回显、不落盘）")
     ini.add_argument("--from-file", help="从已有密码文件迁移")
     ini.add_argument("--account", help="Keychain 里的 account 名，默认取目标名")
@@ -763,6 +923,13 @@ def main():
 
     args = p.parse_args()
 
+    if args.cmd == "setup":
+        ensure_config()
+        cmd_setup(args)
+        return
+
+    ensure_config()
+
     if args.cmd == "list":
         for name, cfg in load_profiles().items():
             print(f"{name:10s} {cfg.get('label', '')}")
@@ -771,7 +938,7 @@ def main():
         return
 
     try:
-        ctx = Ctx(args.profile)
+        ctx = Ctx(args.profile, allow_missing=(args.cmd == "doctor"))
         if args.cmd == "up":
             print("已连接（复用现有会话）" if not up(ctx) else "已连接")
         elif args.cmd == "reconnect":
@@ -786,6 +953,9 @@ def main():
             cmd_probe(ctx, args)
         elif args.cmd == "init":
             cmd_init(ctx, args)
+        elif args.cmd == "doctor":
+            cmd_doctor(ctx, args)
+
         elif args.cmd == "attach":
             cmd_attach(ctx, args)
         elif args.cmd == "sh":
