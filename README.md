@@ -25,6 +25,31 @@
 - **文件传输可靠**：base64 分块 + md5 校验 + 失败自动重试
 - **多目标 / 项目级配置**：同一堡垒机上的多个节点，按项目切换，项目目录跟着走
 
+## 适配对象：TERM-SSHD 类菜单式堡垒机
+
+本项目针对的是国内常见的**自研菜单式堡垒机**（banner 为 `SSH-2.0-TERM-SSHD` 这一类）。下面这些行为都是在真实设备上测出来的，也是同事最容易踩的地方：
+
+| 行为 | 实测表现 | 应对 |
+|---|---|---|
+| banner 不是 OpenSSH | `SSH-2.0-TERM-SSHD`，版本号无参考价值 | 不要按版本推断算法支持，只能实测协商 |
+| 主机密钥只有老算法 | 只 offer `ssh-rsa` / `ssh-dss` | 需 `HostKeyAlgorithms +ssh-rsa`；`ssh-dss` 已被新客户端移除，照抄会报 `Bad key types` |
+| 认证分两段 | 第一跳是域账号密码；选完目标账号后**不再要密码**（凭据由堡垒机托管） | 密码只需要给第一跳，菜单第三级选账号即可 |
+| 只允许一条会话 | 第二条连接会被拒绝，提示 `This account is locked, try again later` | 切目标前必须关闭旧会话，见下方「并发」 |
+| 菜单序号会变 | 增删节点后序号平移；不同节点的账号列表完全不同（有的节点根本没有某个序号） | **只记名字，不记序号** |
+| 空闲会断开 | 一段时间无操作自动踢 | `bj sh` 自动重连，代价几秒 |
+
+### 并发：唯一必须守的规则
+
+堡垒机同一时刻只认一条会话。第二条连接不会立刻报错，而是在选完账号后静默 EOF，或提示 `account is locked`——很容易误判成「账号被封」。
+
+`bj` 已处理：切目标时自动关闭另一后端（tmux / pty）的会话，并带退避重试。但**不要在两个终端里同时跑两个目标**，会互相踢掉。
+
+### 脱敏与内部使用
+
+仓库里只有脱敏模板（`10.0.0.10`、`your_account`、`示例-资产分类`）。同事第一次用跑 `bj probe` 自行选择，名字填进自己的 `~/.bj/config` 或项目 `AGENTS.md`。
+
+真实的堡垒机地址、账号、节点名**不要提交到本仓库**。如果团队想共享一套现成配置，放私有仓库或内部文档，用 `bj setup` 生成后复制 `~/.bj/config` 分发。
+
 ## 平台支持
 
 `bj` 有两个可切换的后端，干的同一件事：持有一个持久 pty、替人在菜单里按键。
@@ -62,22 +87,31 @@ python bj doctor
 
 ## 安装
 
+### 作为 AI skill 使用（推荐）
+
+装好工具，并把 `SKILL.md` 放进 agent 的技能目录（WorkBuddy 与 Claude Code 都读这个位置）：
+
 ```bash
 git clone git@github.com:seqyuan/bj-bastion.git
 cd bj-bastion
 ./install.sh
+
+mkdir -p ~/.workbuddy/skills/bastion
+cp SKILL.md ~/.workbuddy/skills/bastion/SKILL.md
 ```
 
-依赖：`tmux`、`expect`（macOS 自带）、`python3`。
+之后直接说「看下集群上跑的任务」「把这个脚本投上去跑」，agent 会按 `SKILL.md` 的流程调用 `bj`，包括首次配置时弹选项让你选节点和账号。
 
-在 `~/.ssh/config` 配好堡垒机别名，对应配置文件里的 `host`：
+### 只用命令行
 
+```bash
+git clone git@github.com:seqyuan/bj-bastion.git
+cd bj-bastion && ./install.sh
 ```
-Host bastion
-    Hostname bastion.example.com
-    Port 22
-    User your_domain_account
-```
+
+依赖：`tmux`、`expect`（macOS 自带）、`python3`。Windows 原生只需 `python3` + `pywinpty`。
+
+`install.sh` 会把 `bj` 放到 `~/.local/bin`、`login.exp` 放到 `~/.bj/`，并在没有配置时从 `config.example` 生成一份。
 
 ## 首次使用
 
