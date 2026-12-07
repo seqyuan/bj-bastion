@@ -83,6 +83,21 @@ bj init                      # 终端里输密码（不回显），存入 Keycha
 bj doctor                    # 确认依赖和配置都齐了
 ```
 
+`setup` 会先对目标做一次真实连接，按服务端报的 `Their offer:` 逐项补齐老算法，写进 `~/.ssh/config`：
+
+- 老服务器（只提供 `ssh-rsa` 主机密钥、`diffie-hellman-group14-sha1`、`hmac-sha1` 之类）→ 自动生成 `HostKeyAlgorithms +ssh-rsa` 等参数。新客户端（OpenSSH 8.8+）默认已禁用这些，不补就协商失败。
+- 客户端已彻底移除的算法（如 `ssh-dss`）会被自动丢弃，否则会得到 `Bad key types`。
+- 判定依据不是版本号，而是**能否走到认证阶段**——只有出现 `Permission denied` 才算算法协商成功。堡垒机常用自研 sshd，banner 五花八门，靠版本猜不准。
+- 不想探测加 `--no-probe`。
+
+```
+Host bastion
+    Hostname 203.0.113.9
+    Port 22
+    User your_domain_account
+    HostKeyAlgorithms +ssh-rsa
+```
+
 然后探测堡垒机的三级菜单，把候选里的**名字**填进 `~/.bj/config`：
 
 ```bash

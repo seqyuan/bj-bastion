@@ -41,6 +41,10 @@ bj setup --host bastion --hostname <地址> --port <端口> --user <账号>
 
 它会写入 `~/.ssh/config` 和 `~/.bj/config`，幂等，重复执行不会重复写。
 
+**兼容参数也会自动探测**：`setup` 用真实连接试一次算法协商，按服务端报的 `Their offer:` 补齐 `HostKeyAlgorithms +ssh-rsa` 一类参数。老服务器（RHEL6/7 时代的 OpenSSH）几乎都需要，新客户端默认禁用了 SHA-1 系列算法。判定依据是能否走到认证阶段（出现 `Permission denied`），不是版本号——堡垒机多用自研 sshd，banner 不可信。
+
+如果探测失败或超时，用 `bj setup ... --no-probe` 先写基础配置，再手工加参数。
+
 **第 2 步：密码交给用户自己**
 
 明确告诉用户：**请不要把密码发给我**，在终端里执行，输入过程不回显。

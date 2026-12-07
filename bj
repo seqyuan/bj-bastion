@@ -711,6 +711,103 @@ def cmd_doctor(ctx, args):
         print("密码：bj init 交互输入（不回显）")
 
 
+def _read_banner(host, port, timeout=6):
+    import socket
+    try:
+        s = socket.create_connection((host, int(port)), timeout=timeout)
+        s.settimeout(timeout)
+        data = s.recv(256).decode("utf-8", "replace").strip()
+        s.close()
+        return data
+    except (OSError, ValueError):
+        return ""
+
+
+_QOPT = {"HostKeyAlgorithms": "key", "PubkeyAcceptedAlgorithms": "key",
+         "KexAlgorithms": "kex", "MACs": "mac", "Ciphers": "cipher"}
+
+
+def _client_supported(opt):
+    """当前 ssh 客户端实际支持的算法集合（ssh -Q）。新版本已移除 ssh-dss 等，
+    直接照抄服务端 offer 会得到 'Bad key types'。"""
+    q = _QOPT.get(opt)
+    if not q:
+        return set()
+    try:
+        r = subprocess.run(["ssh", "-Q", q], capture_output=True, text=True, timeout=10)
+        return set(r.stdout.split())
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+
+
+def detect_ssh_params(hostname, port, user, max_rounds=5):
+    """探测目标 sshd 需要的兼容算法参数。
+    新客户端（OpenSSH 8.8+）默认禁用 ssh-rsa/SHA-1，老服务器会协商失败；
+    这里用真实连接尝试，按服务端报的 'Their offer' 逐项补齐，直到能走到认证阶段。
+    返回 (param_lines, 判定说明)。"""
+    import socket
+    banner = _read_banner(hostname, port)
+    if not banner.startswith("SSH-"):
+        return [], f"端口 {port} 没有 SSH 响应（banner 为空或被防火墙拦）"
+
+    notes = [f"服务端: {banner}"]
+    params = []
+    for _ in range(max_rounds):
+        opts = []
+        for p in params:
+            opts += ["-o", p]
+        cmd = ["ssh", "-o", "BatchMode=no",
+               "-o", "NumberOfPasswordPrompts=0",
+               "-o", "PreferredAuthentications=password,publickey",
+               "-o", "StrictHostKeyChecking=accept-new",
+               "-o", "ConnectTimeout=8",
+               *opts, "-p", str(port), f"{user}@{hostname}", "exit"]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+        except subprocess.TimeoutExpired:
+            return params, "连接超时（网络不通或端口被拦）"
+        err = (r.stderr or "") + (r.stdout or "")
+
+        if "Permission denied" in err or "Authenticated to" in err:
+            notes.append("算法协商通过，可进入认证阶段")
+            return params, "；".join(notes)
+        if "Connection refused" in err:
+            return params, f"端口 {port} 拒绝连接"
+        if "Connection timed out" in err or "Operation timed out" in err:
+            return params, "连接超时"
+
+        m = re.search(
+            r"no matching (host key type|key exchange method|MAC|cipher|key type)"
+            r"[^\r\n]*?Their offer: ([^\r\n]+)", err, re.S)
+        if not m:
+            tail = err.strip().splitlines()[-1] if err.strip() else "无输出"
+            notes.append(f"未识别的失败: {tail[:120]}")
+            return params, "；".join(notes)
+
+        kind, offer = m.group(1), [x.strip() for x in m.group(2).split(",") if x.strip()]
+        key = {"host key type": "HostKeyAlgorithms",
+               "key exchange method": "KexAlgorithms",
+               "MAC": "MACs",
+               "cipher": "Ciphers",
+               "key type": "PubkeyAcceptedAlgorithms"}.get(kind)
+        if not key:
+            return params, f"不支持的协商类别: {kind}"
+        usable = [o for o in offer if o in _client_supported(key)]
+        dropped = [o for o in offer if o not in usable]
+        if not usable:
+            notes.append(f"服务端只提供客户端已废弃的 {kind}: {','.join(dropped)}")
+            return params, "；".join(notes)
+        line = f"{key} " + ",".join("+" + o for o in usable)
+        if dropped:
+            notes.append(f"{key} 已丢弃客户端不支持的 {','.join(dropped)}")
+        if line in params:
+            return params, "；".join(notes + ["补参数后仍失败，可能需要手动指定"])
+        params.append(line)
+        notes.append(f"补 {key}（服务端只提供 {len(offer)} 种老算法）")
+
+    return params, "；".join(notes) + "（达到最大尝试次数）"
+
+
 def ensure_config():
     """配置文件缺失时创建最小模板，让首次使用的命令都能跑起来"""
     if os.path.exists(CONF_FILE):
@@ -735,14 +832,30 @@ def cmd_setup(args):
     existing = ""
     if os.path.exists(sshcfg):
         existing = open(sshcfg, encoding="utf-8").read()
+
+    params = []
+    if not args.no_probe:
+        print(f"探测 {hostname}:{port} 的 SSH 兼容性…")
+        params, note = detect_ssh_params(hostname, port, user)
+        print(f"  {note}")
+        for p in params:
+            print(f"  -> {p}")
+        if not params:
+            print("  无需额外兼容参数")
+
     if re.search(rf"^\s*Host\s+{re.escape(host)}\s*$", existing, re.M | re.I):
-        print(f"~/.ssh/config 已存在 Host {host}，跳过")
+        print(f"~/.ssh/config 已存在 Host {host}，未改动")
+        if params:
+            print("  上面探测到的参数请自行加到该 Host 段")
     else:
-        block = f"\nHost {host}\n    Hostname {hostname}\n    Port {port}\n    User {user}\n"
+        lines = [f"\nHost {host}", f"    Hostname {hostname}",
+                 f"    Port {port}", f"    User {user}"]
+        lines += [f"    {p}" for p in params]
         with open(sshcfg, "a", encoding="utf-8") as f:
-            f.write(block)
+            f.write("\n".join(lines) + "\n")
         os.chmod(sshcfg, 0o600)
-        print(f"已写入 ~/.ssh/config: Host {host} -> {user}@{hostname}:{port}")
+        print(f"已写入 ~/.ssh/config: Host {host} -> {user}@{hostname}:{port}"
+              + (f"（含 {len(params)} 条兼容参数）" if params else ""))
 
     ensure_config()
     text = open(CONF_FILE, encoding="utf-8").read()
@@ -862,6 +975,7 @@ def main():
     st.add_argument("--user", required=True, help="堡垒机登录用账号")
     st.add_argument("--profile", help="目标名，默认取 -p")
     st.add_argument("--label")
+    st.add_argument("--no-probe", action="store_true", help="跳过 SSH 兼容性探测")
 
     ini = sub.add_parser("init", help="把登录密码存入系统凭据库（不回显、不落盘）")
     ini.add_argument("--from-file", help="从已有密码文件迁移")
