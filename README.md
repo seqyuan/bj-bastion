@@ -183,15 +183,45 @@ bj sh 'hostname; qstat -u $USER'
 
 ## 关于密码
 
-推荐 `bj init`：`getpass` 交互读取，写入 macOS Keychain，配置里只留读取命令：
-
-```
-password_cmd = security find-generic-password -w -s bj-bastion -a your_account
+```bash
+bj init          # 终端里输两次（不回显），写入系统凭据库
 ```
 
-登录时 `expect` 直接执行这条命令取密码，**明文只在 expect 进程内存里**：不进配置文件、不进 argv、不写磁盘、不打日志。
+**默认输两次**。输错一次的代价不只是重试——它会记一次堡垒机失败次数，而 TERM-SSHD 对「认证失败」和「并发会话」都回 `account is locked`，很容易被误判成账号被封。`--no-verify` 可以只输一次。
 
-非 macOS 可填任意输出密码到 stdout 的命令（`secret-tool lookup`、`pass show`、`op read` 等）。也支持退化为 600 权限的密码文件：
+按平台落到不同位置：
+
+| 平台 | 存储位置 | 说明 |
+|---|---|---|
+| macOS | 登录 Keychain | `service=bj-bastion`，account 沿用配置里的账号名 |
+| Windows | DPAPI 加密文件 `~/.bj/secret-<目标>.dpapi` | 绑定当前 Windows 用户，文件被拷走也解不开 |
+| Linux | `secret-tool`（libsecret） | 密码走 stdin，不进 argv |
+
+配置里只留一条 `password_cmd`（把密码输出到 stdout 的命令），登录时由 `bj` 执行。**明文只存在于那一瞬间的进程内存**：不进配置文件、不进命令行参数、不写磁盘、不打日志。
+
+存完会提示「跑 `bj up` 验证」。认证失败就重跑 `bj init` 覆盖（不会产生重复条目）。
+
+### 不要让 AI 用输入框收密码
+
+对话里的输入框，内容会进入上下文，等于明文留痕。正确做法就是自己在终端敲 `bj init`。
+
+这不是靠约定——`bj init` 会检查 `sys.stdin.isatty()`，非交互环境（管道、脚本、AI 执行器）直接拒绝：
+
+```
+bj: 需要在终端里交互输入；从文件迁移请用 --from-file
+```
+
+所以密码这一步物理上只能由你本人完成。
+
+### 从已有密码文件迁移
+
+```bash
+bj init --from-file ~/旧密码文件    # 迁完建议删掉原文件
+```
+
+`--from-file` 只用于迁移，不要用 `echo 密码 | bj init --from-file /dev/stdin`，那会让密码进 shell 历史。
+
+也支持长期使用 600 权限文件：
 
 ```
 password_file = ~/.bj/secret

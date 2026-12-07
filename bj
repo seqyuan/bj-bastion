@@ -360,7 +360,7 @@ def _pty_login(ctx, picks, level_only=None):
     pcmd = ctx.cfg.get("password_cmd", "")
     pwfile = ctx.cfg.get("password_file", "")
     if pcmd:
-        pw = subprocess.run(["sh", "-c", pcmd], capture_output=True, text=True).stdout.strip()
+        pw = _run_password_cmd(pcmd).stdout.strip()
     elif pwfile:
         pw = open(os.path.expanduser(pwfile), encoding="utf-8").read().strip()
     else:
@@ -996,11 +996,51 @@ def cmd_probe(ctx, args):
     }, ensure_ascii=False, indent=2))
 
 
+def _run_password_cmd(cmd):
+    """password_cmd 的跨平台执行：POSIX 用 sh，Windows 用 PowerShell"""
+    if sys.platform == "win32":
+        return subprocess.run(["powershell", "-NoProfile", "-NonInteractive",
+                               "-Command", cmd], capture_output=True, text=True)
+    return subprocess.run(["sh", "-c", cmd], capture_output=True, text=True)
+
+
+def _dpapi_path(profile):
+    return os.path.join(CONF_DIR, f"secret-{profile}.dpapi")
+
+
+def _dpapi_cmd(profile):
+    """Windows 凭据：DPAPI 加密文件，绑定当前用户，拷走也解不开"""
+    path = _dpapi_path(profile)
+    return ("$s=Get-Content '" + path + "'|ConvertTo-SecureString;"
+            "[Runtime.InteropServices.Marshal]::PtrToStringAuto("
+            "[Runtime.InteropServices.Marshal]::SecureStringToBSTR($s))")
+
+
+def _dpapi_store(profile, pw):
+    path = _dpapi_path(profile)
+    script = (
+        "$ErrorActionPreference='Stop';"
+        f"$p='{path}';"
+        "$plain=[Console]::In.ReadToEnd().Trim();"
+        "$sec=ConvertTo-SecureString $plain -AsPlainText -Force;"
+        "ConvertFrom-SecureString $sec | Set-Content -Path $p -Encoding ASCII"
+    )
+    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive",
+                        "-Command", script], input=pw, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise BjError(f"DPAPI 写入失败: {r.stderr.strip()[:200]}")
+    return path
+
+
 def cmd_init(ctx, args):
     """把登录密码放进系统凭据库，避免明文文件与命令行参数"""
     import getpass
     svc = ctx.cfg.get("keychain_service", "bj-bastion")
-    acct = args.account or ctx.name
+    acct = args.account
+    if not acct:
+        # 沿用配置里已有的账号名，避免存成另一个条目导致对不上
+        m = re.search(r"-a\s+(\S+)", ctx.cfg.get("password_cmd", ""))
+        acct = m.group(1) if m else ctx.name
 
     if args.from_file:
         pw = open(args.from_file, encoding="utf-8").read().strip()
@@ -1008,10 +1048,10 @@ def cmd_init(ctx, args):
         if not sys.stdin.isatty():
             raise BjError("需要在终端里交互输入；脚本场景请用 --from-file")
         pw = getpass.getpass(f"输入 [{acct}] 的堡垒机登录密码（不回显）: ")
-        if args.verify:
+        if not args.no_verify:
             again = getpass.getpass("再输一次确认: ")
             if again != pw:
-                raise BjError("两次输入不一致")
+                raise BjError("两次输入不一致，未保存")
     if not pw:
         raise BjError("密码为空")
 
@@ -1028,6 +1068,11 @@ def cmd_init(ctx, args):
             raise BjError("写入后校验不一致")
         print(f"已存入 macOS Keychain（service={svc}, account={acct}）")
         print(f"配置里写：password_cmd = security find-generic-password -w -s {svc} -a {acct}")
+    elif sys.platform == "win32":
+        path = _dpapi_store(acct, pw)
+        print(f"已用 Windows DPAPI 加密保存：{path}")
+        print("（绑定当前 Windows 用户，文件被拷走也解不开）")
+        print("配置里写：password_cmd = " + _dpapi_cmd(acct))
     elif shutil.which("secret-tool"):
         # 密码走 stdin，不进 argv
         r = subprocess.run(
@@ -1041,7 +1086,12 @@ def cmd_init(ctx, args):
     else:
         print("没找到可用的系统凭据库（macOS 用 security，Linux 装 libsecret 后有 secret-tool）。")
         print("备选：把密码写进权限 600 的文件，配置用 password_file 指向它：")
-        print(f"  printf '%s' '密码' > ~/.bj/secret && chmod 600 ~/.bj/secret")
+        print("  printf '%s' '密码' > ~/.bj/secret && chmod 600 ~/.bj/secret")
+        return
+
+    print()
+    print("下一步：跑 bj up 验证能否登录。")
+    print("若认证失败，重跑 bj init 覆盖即可（不会产生重复条目）。")
 
 
 def _is_wsl():
@@ -1093,8 +1143,7 @@ def cmd_doctor(ctx, args):
     have = True
     if ctx.cfg.get("password_cmd"):
         src = "password_cmd"
-        probe = subprocess.run(["sh", "-c", ctx.cfg["password_cmd"]],
-                               capture_output=True, text=True)
+        probe = _run_password_cmd(ctx.cfg["password_cmd"])
         if probe.returncode != 0 or not probe.stdout.strip():
             have = False
             src = "password_cmd（取不到密码，先跑 bj init）"
@@ -1287,9 +1336,12 @@ def cmd_setup(args):
     if re.search(rf"^\[{re.escape(profile)}\]\s*$", text, re.M):
         print(f"~/.bj/config 已存在 [{profile}]，未改动")
     else:
-        pw_cmd = (f"secret-tool lookup service bj-bastion account {profile}"
-                  if sys.platform != "darwin"
-                  else f"security find-generic-password -w -s bj-bastion -a {profile}")
+        if sys.platform == "darwin":
+            pw_cmd = f"security find-generic-password -w -s bj-bastion -a {profile}"
+        elif sys.platform == "win32":
+            pw_cmd = _dpapi_cmd(profile)
+        else:
+            pw_cmd = f"secret-tool lookup service bj-bastion account {profile}"
         block = (f"\n[{profile}]\nhost = {host}\n"
                  f"password_cmd = {pw_cmd}\n"
                  f"class =\nasset =\naccount =\npath = ~/\nlabel = {args.label or profile}\n")
@@ -1410,7 +1462,7 @@ def main():
     ini = sub.add_parser("init", help="把登录密码存入系统凭据库（不回显、不落盘）")
     ini.add_argument("--from-file", help="从已有密码文件迁移")
     ini.add_argument("--account", help="Keychain 里的 account 名，默认取目标名")
-    ini.add_argument("--verify", action="store_true", help="要求输入两次")
+    ini.add_argument("--no-verify", action="store_true", help="只输一次（默认输两次防手误）")
     sub.add_parser("up", help="建立/复活会话")
 
     pr = sub.add_parser("probe", help="分级探测菜单候选（供首次配置用）")
