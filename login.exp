@@ -1,0 +1,120 @@
+#!/usr/bin/expect -f
+# 穿过堡垒机 TUI 菜单到达目标 shell
+# 由 bj 注入环境变量：
+#   BJ_HOST / BJ_PW_FILE              连接信息
+#   BJ_CLASS / BJ_ASSET / BJ_ACCOUNT  按“名字”匹配菜单项（推荐，序号变了也不怕）
+#   BJ_MENU                           兜底：直接给序号，如 1,1,12
+#   BJ_LEVEL_ONLY=N                   探测模式：只到第 N 级菜单，输出候选后退出
+
+set timeout 60
+# 菜单屏可能超过默认 2000 字节缓冲，超出会从头截断，导致漏掉前面的候选
+match_max 500000
+
+proc getenv {name} {
+    global env
+    if {[info exists env($name)]} { return $env($name) }
+    return ""
+}
+
+set host $env(BJ_HOST)
+
+# 密码来源：优先从系统凭据库取（命令输出到 stdout，不落盘、不进 argv），
+# 其次读权限受限的密码文件。明文不会出现在环境变量里。
+set pcmd   [getenv BJ_PW_CMD]
+set pwfile [getenv BJ_PW_FILE]
+if {$pcmd ne ""} {
+    if {[catch {exec sh -c $pcmd} pw]} {
+        puts "\n@@FAIL@@keychain"
+        exit 13
+    }
+    set pw [string trim $pw]
+} elseif {$pwfile ne ""} {
+    set pw [string trim [exec cat $pwfile]]
+} else {
+    puts "\n@@FAIL@@nopassword"
+    exit 14
+}
+
+# 从菜单屏文本里抽出 {序号 名称} 交替列表
+proc parse_items {buf} {
+    set out {}
+    foreach line [split $buf "\n"] {
+        set l [string trim $line]
+        if {[regexp {^([0-9]+):[ \t]*(.+)$} $l -> idx name]} {
+            set name [string trim $name]
+            regsub {^\*[ \t]*} $name "" name
+            if {$name ne ""} { lappend out $idx $name }
+        }
+    }
+    return $out
+}
+
+# 名字 -> 序号：先精确，再唯一包含；失败返回 -1
+proc resolve {buf want} {
+    if {$want eq ""} { return -1 }
+    set items [parse_items $buf]
+    foreach {i n} $items {
+        if {$n eq $want} { return $i }
+    }
+    set hits {}
+    foreach {i n} $items {
+        if {[string first $want $n] >= 0} { lappend hits $i }
+    }
+    if {[llength $hits] == 1} { return [lindex $hits 0] }
+    return -1
+}
+
+proc dump_items {buf} {
+    puts ""
+    foreach {i n} [parse_items $buf] { puts "@@ITEM@@$i\t$n" }
+}
+
+spawn ssh -o StrictHostKeyChecking=accept-new $host
+
+expect {
+    -re "Password:" { send -- "$pw\r" }
+    -re "password:" { send -- "$pw\r" }
+    eof             { puts "\n@@FAIL@@ssh"; exit 11 }
+    timeout         { puts "\n@@FAIL@@password"; exit 12 }
+}
+
+set names   [list [getenv BJ_CLASS] [getenv BJ_ASSET] [getenv BJ_ACCOUNT]]
+set menu    [split [getenv BJ_MENU] ,]
+set only    [getenv BJ_LEVEL_ONLY]
+set prompts [list "请选择资产分类" "请选择目标资产" "请选择登录账号"]
+
+set i 0
+foreach p $prompts {
+    expect {
+        -re $p  { }
+        eof     { puts "\n@@FAIL@@menu$i"; exit 21 }
+        timeout { puts "\n@@FAIL@@menu$i-timeout"; exit 22 }
+    }
+    set buf $expect_out(buffer)
+
+    if {$only ne "" && $only == $i} {
+        dump_items $buf
+        exit 0
+    }
+
+    set want [lindex $names $i]
+    if {$want eq ""} {
+        set want [string trim [lindex $menu $i]]
+    }
+    # 纯数字视为序号，其余按名字匹配
+    if {[regexp {^[0-9]+$} $want]} {
+        set pick $want
+    } else {
+        set pick [resolve $buf $want]
+    }
+
+    if {$pick < 0} {
+        puts "@@NOMATCH@@$i"
+        dump_items $buf
+        exit 30
+    }
+    send -- "$pick\r"
+    incr i
+}
+
+interact

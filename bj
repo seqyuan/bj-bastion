@@ -1,0 +1,830 @@
+#!/usr/bin/env python3
+"""bj —— 通过堡垒机在本机操作集群（多目标）
+
+  bj [-p 目标] <子命令>
+  bj list                       列出已配置目标
+  bj up / reconnect / down / status / attach
+  bj sh "命令" [--timeout 60]   执行命令，取回 stdout 与退出码
+  bj run 本地脚本 [参数...]      上传到远端并执行（.sh/.py 自动选解释器）
+  bj submit 本地脚本 [--dir 目录] 上传并 qsub 提交，打印作业号
+  bj serve start 名称 端口 "cmd" 远端常驻启动（nohup），返回可直连地址
+  bj serve stop 名称 / list / log 名称
+  bj push 本地 远端 / pull 远端 本地 / edit 远端 / ls [远端目录]
+  bj find 名字 [起始目录]        远端 find
+  bj mon "命令" [间隔秒]         循环刷新
+"""
+
+import argparse
+import base64
+import configparser
+import hashlib
+import json
+import os
+import re
+import secrets
+import shlex
+import subprocess
+import sys
+import time
+
+TMUX_BASE = ["tmux", "-L", "bjsock"]
+WIDTH, HEIGHT = 300, 60
+HISTORY = 200000
+HOME = os.path.expanduser("~")
+CONF_DIR = os.path.join(HOME, ".bj")
+CONF_FILE = os.path.join(CONF_DIR, "config")
+LOGIN_EXP = os.path.join(CONF_DIR, "login.exp")
+SERVE_DIR = "~/.bj_serve"
+RUN_DIR = "~/.bj_run"
+
+
+class BjError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- 配置
+
+def load_profiles():
+    cp = configparser.ConfigParser()
+    if not cp.read(CONF_FILE, encoding="utf-8"):
+        raise BjError(f"读不到配置: {CONF_FILE}")
+    return {s: dict(cp.items(s)) for s in cp.sections()}
+
+
+def project_overrides():
+    """项目根 AGENTS.md 里的「## 集群」段，可覆盖 profile / 节点 / 路径"""
+    p = os.path.join(os.getcwd(), "AGENTS.md")
+    if not os.path.exists(p):
+        return {}
+    try:
+        txt = open(p, encoding="utf-8").read()
+    except OSError:
+        return {}
+    m = re.search(r"^##\s*集群[^\n]*\n(.*?)(?=^##\s|\Z)", txt, re.S | re.M)
+    if not m:
+        return {}
+    d = {}
+    for line in m.group(1).splitlines():
+        mm = re.match(r"^\s*[-*]\s*([A-Za-z_]+)\s*:\s*(.+?)\s*$", line)
+        if mm:
+            d[mm.group(1).lower()] = mm.group(2)
+    return d
+
+
+class Ctx:
+    def __init__(self, name=None):
+        profiles = load_profiles()
+        ov = project_overrides()
+        name = name or ov.get("profile") or os.environ.get("BJ_PROFILE") or "default"
+        if name not in profiles:
+            raise BjError(f"没有这个目标: {name}（可用: {', '.join(profiles)}）")
+        self.name = name
+        self.cfg = dict(profiles[name])
+        for k in ("class", "asset", "account", "path", "addr", "label"):
+            if ov.get(k):
+                self.cfg[k] = ov[k]
+        self.session = f"bjvpn-{name}"
+        self.target = f"{self.session}:main"
+        self.path = self.cfg.get("path") or "~/"
+        self.overrides = ov
+
+
+# ---------------------------------------------------------------- tmux 基础
+
+def tmux(*args, check=False):
+    p = subprocess.run(TMUX_BASE + list(args), capture_output=True, text=True)
+    if check and p.returncode != 0:
+        raise BjError(f"tmux {' '.join(args)} 失败: {p.stderr.strip()}")
+    return p.stdout
+
+
+def has_session(ctx):
+    return subprocess.run(
+        TMUX_BASE + ["has-session", "-t", ctx.session], capture_output=True
+    ).returncode == 0
+
+
+def pane(ctx, hist=HISTORY):
+    return tmux("capture-pane", "-p", "-t", ctx.target, "-S", f"-{hist}")
+
+
+def _clean_body(body, cmd):
+    """从 marker 之间取出干净输出：剔除内部标记行、prompt 残行、命令回显"""
+    lines = [l for l in body.splitlines()
+             if "__BJS_" not in l and "__BJE_" not in l and "__BJPING_" not in l]
+    c = cmd.strip()
+    head = 0
+    for i, l in enumerate(lines[:8]):
+        s = l.strip()
+        if (not s) or s in ("$", "#", "%", ">", "❯", ">>") \
+           or (s.endswith("]") and "@" in s) \
+           or s.startswith(("$", "#", ">", "❯")) or (c and c[:40] in s):
+            head = i + 1
+        else:
+            break
+    lines = lines[head:]
+    while lines:
+        s = lines[-1].strip()
+        if not s or s in ("$", "#", "%", ">", "❯") or (s.endswith("]") and "@" in s):
+            lines.pop()
+        else:
+            break
+    return "\n".join(lines)
+
+
+def send(ctx, text, delay=0.06):
+    tmux("send-keys", "-t", ctx.target, "-l", "--", text, check=True)
+    time.sleep(delay)
+    tmux("send-keys", "-t", ctx.target, "Enter", check=True)
+    time.sleep(delay)
+
+
+def wait_for(ctx, pattern, timeout=60, poll=0.25):
+    rx = re.compile(pattern, re.M)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not has_session(ctx):
+            return False
+        if rx.search(pane(ctx)):
+            return True
+        time.sleep(poll)
+    return False
+
+
+# ---------------------------------------------------------------- 连接
+
+def is_alive(ctx):
+    if not has_session(ctx):
+        return False
+    nonce = secrets.token_hex(3)
+    try:
+        send(ctx, f"echo __BJPING_{nonce}__")
+        return wait_for(ctx, rf"^[ \t]*__BJPING_{nonce}__[ \t]*$", timeout=4)
+    except BjError:
+        return False
+
+
+def teardown(ctx):
+    subprocess.run(TMUX_BASE + ["kill-session", "-t", ctx.session], capture_output=True)
+
+
+def close_others(ctx, quiet=True):
+    """堡垒机限制并发会话：切目标前必须先关掉别的 bjvpn-* 会话"""
+    out = tmux("list-sessions", "-F", "#{session_name}")
+    killed = []
+    for s in (out or "").splitlines():
+        s = s.strip()
+        if s.startswith("bjvpn-") and s != ctx.session:
+            subprocess.run(TMUX_BASE + ["kill-session", "-t", s], capture_output=True)
+            killed.append(s.replace("bjvpn-", ""))
+    if killed:
+        time.sleep(1.2)
+        if not quiet:
+            print(f"（关闭其它目标的会话：{', '.join(killed)}）", file=sys.stderr)
+    return killed
+
+
+def wait_shell(ctx, timeout=75):
+    """判定远端 shell 就绪。
+    先看 prompt（快），但 PS1 因人而异（可能是 ❯、%、带颜色、多行、无提示符），
+    所以退化到「发一个带随机标记的 echo，等它出现」——与提示符长什么样无关。
+    返回 'prompt' / 'marker' / None。"""
+    if os.environ.get("BJ_FORCE_MARKER") != "1":
+        if wait_for(ctx, r"[\$#%>❯][ \t]*$", timeout=5):
+            return "prompt"
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        tag = f"__BJRDY_{secrets.token_hex(3)}__"
+        try:
+            send(ctx, f"echo {tag}", delay=0.25)
+        except BjError:
+            return None
+        if wait_for(ctx, re.escape(tag), timeout=5):
+            return "marker"
+        if not has_session(ctx):
+            return None
+    return None
+
+
+def _note_ready_mode(ctx, mode):
+    """记住这台机器是怎么判定就绪的，排查用"""
+    cp = _cache_path(ctx.name)
+    try:
+        c = json.load(open(cp, encoding="utf-8")) if os.path.exists(cp) else {}
+    except (OSError, ValueError):
+        c = {}
+    c["ready_mode"] = mode
+    c["ready_ts"] = time.time()
+    try:
+        json.dump(c, open(cp, "w", encoding="utf-8"), ensure_ascii=False)
+    except OSError:
+        pass
+
+
+def up(ctx, force=False, quiet=False, attempt=1, refresh_menu=False):
+    if not force and is_alive(ctx):
+        return False
+    if has_session(ctx):
+        teardown(ctx)
+    close_others(ctx)
+    time.sleep(0.6 * attempt)
+    menu = resolve_menu(ctx, refresh=refresh_menu)
+    tmux("new-session", "-d", "-s", "__bjinit__", "-x", str(WIDTH), "-y", str(HEIGHT))
+    tmux("set-option", "-g", "history-limit", str(HISTORY))
+    tmux("kill-session", "-t", "__bjinit__")
+
+    envs = " ".join([
+        f"BJ_HOST={shlex.quote(ctx.cfg.get('host', 'nvpn'))}",
+        f"BJ_PW_CMD={shlex.quote(ctx.cfg.get('password_cmd', ''))}",
+        f"BJ_PW_FILE={shlex.quote(ctx.cfg.get('password_file', ''))}",
+        "BJ_CLASS=''", "BJ_ASSET=''", "BJ_ACCOUNT=''",
+        f"BJ_MENU={shlex.quote(menu or '')}",
+    ])
+    tmux(
+        "new-session", "-d", "-s", ctx.session, "-n", "main",
+        "-x", str(WIDTH), "-y", str(HEIGHT),
+        f"{envs} exec expect -f {shlex.quote(LOGIN_EXP)}",
+    )
+    mode = wait_shell(ctx)
+    if not mode:
+        tail = "\n".join(pane(ctx).splitlines()[-10:])
+        teardown(ctx)
+        if attempt < 3:
+            # 堡垒机对并发会话有释放延迟，退避后重试
+            time.sleep(4 * attempt)
+            return up(ctx, force=True, quiet=quiet, attempt=attempt + 1, refresh_menu=False)
+        raise BjError(f"[{ctx.name}] 登录未完成，最后几行:\n{tail}")
+    _note_ready_mode(ctx, mode)
+    if not quiet:
+        print(f"已连接 [{ctx.name}] {ctx.cfg.get('label', '')}".strip(), file=sys.stderr)
+    return True
+
+
+def ensure(ctx):
+    if not has_session(ctx):
+        up(ctx)
+
+
+# ---------------------------------------------------------------- 执行
+
+def sh(ctx, cmd, timeout=120, retry=True):
+    """执行单行命令，返回 (rc, 输出)"""
+    ensure(ctx)
+    if "\n" in cmd:
+        raise BjError("不支持多行命令；请用 bj run 跑脚本")
+
+    nonce = secrets.token_hex(4)
+    start_re = re.compile(rf"^[ \t]*__BJS_{nonce}__[ \t]*$", re.M)
+    end_re = re.compile(rf"^[ \t]*__BJE_{nonce}__ rc=(-?\d+)[ \t]*$", re.M)
+
+    send(ctx, f"echo __BJS_{nonce}__")
+    send(ctx, cmd)
+    send(ctx, f"echo __BJE_{nonce}__ rc=$?")
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        txt = pane(ctx)
+        m_start = None
+        for m in start_re.finditer(txt):
+            m_start = m
+        if m_start:
+            m_end = end_re.search(txt, m_start.end())
+            if m_end:
+                rc = int(m_end.group(1))
+                body = txt[m_start.end():m_end.start()]
+                cut = body.rfind(f"echo __BJE_{nonce}__")
+                if cut != -1:
+                    body = body[:cut]
+                return rc, _clean_body(body, cmd)
+        time.sleep(0.25)
+
+    if not is_alive(ctx):
+        if retry:
+            up(ctx, force=True, quiet=True)
+            return sh(ctx, cmd, timeout=timeout, retry=False)
+        raise BjError("隧道中断，已重连；请确认远端状态")
+    raise BjError(f"命令 {timeout}s 未返回: {cmd}")
+
+
+def sh_ok(ctx, cmd, **kw):
+    rc, out = sh(ctx, cmd, **kw)
+    if rc != 0:
+        raise BjError(f"命令返回 {rc}: {cmd}\n{out}")
+    return out
+
+
+# ---------------------------------------------------------------- 文件
+
+def q(p):
+    if p == "~":
+        return '"$HOME"'
+    if p.startswith("~/"):
+        return '"$HOME"/' + shlex.quote(p[2:])
+    return shlex.quote(p)
+
+
+def local_md5(data):
+    return hashlib.md5(data).hexdigest()
+
+
+def remote_md5(ctx, path):
+    rc, out = sh(ctx, f"md5sum {q(path)} 2>/dev/null | cut -d' ' -f1")
+    return out.strip() if rc == 0 else ""
+
+
+def push(ctx, local, remote, attempts=3):
+    """上传并校验；heredoc 传输偶有竞态，失败自动重试"""
+    ensure(ctx)
+    with open(local, "rb") as f:
+        data = f.read()
+    want = local_md5(data)
+    last = None
+    for _ in range(attempts):
+        try:
+            _push_once(ctx, data, remote)
+            got = remote_md5(ctx, remote)
+            if got and got == want:
+                print(f"已上传 {local} -> {remote}（{len(data)} 字节）", file=sys.stderr)
+                return
+            last = f"校验不符（远端 {got or '空'} / 本地 {want}）"
+        except BjError as e:
+            last = str(e)
+        teardown_tmp = f"/tmp/.bj_put_*"
+        sh(ctx, f"rm -f {teardown_tmp}", timeout=20)
+        time.sleep(0.3)
+    raise BjError(f"上传失败: {remote}（{last}）")
+
+
+def _push_once(ctx, data, remote):
+    b64 = base64.b64encode(data).decode()
+    lines = [b64[i:i + 2000] for i in range(0, len(b64), 2000)]
+    nonce = secrets.token_hex(4)
+    tmp = f"/tmp/.bj_put_{nonce}.b64"
+    eof = f"__BJEOF_{nonce}__"
+
+    send(ctx, f"cat > {tmp} <<'{eof}'")
+    # 等 bash 的 PS2 提示符（>）出现，确认已进入 heredoc 输入态
+    time.sleep(0.45)
+    for ln in lines:
+        tmux("send-keys", "-t", ctx.target, "-l", "--", ln, check=True)
+        tmux("send-keys", "-t", ctx.target, "Enter", check=True)
+        time.sleep(0.022)
+    time.sleep(0.15)
+    send(ctx, eof)
+    sh_ok(
+        ctx,
+        f"base64 -d {tmp} > {tmp}.out && mv -f {tmp}.out {q(remote)} && rm -f {tmp} "
+        f"&& [ -s {q(remote)} ] && echo PUSH_OK",
+        timeout=120,
+    )
+
+
+def pull(ctx, remote, local):
+    ensure(ctx)
+    size = sh_ok(ctx, f"stat -c %s {q(remote)} 2>/dev/null || wc -c < {q(remote)}").strip()
+    try:
+        size = int(size)
+    except ValueError:
+        raise BjError(f"读不到远端文件大小: {remote}\n{size}")
+    total = ((size * 4 + 2) // 3 + 75) // 76
+
+    chunks, step, i = [], 800, 1
+    while i <= max(total, 1):
+        j = min(i + step - 1, total)
+        rc, out = sh(ctx, f"base64 -w 76 {q(remote)} | sed -n '{i},{j}p'", timeout=120)
+        if rc != 0:
+            raise BjError(f"下载失败: {out}")
+        chunks.append(out.replace("\n", ""))
+        i = j + 1
+    data = base64.b64decode("".join(chunks))
+    with open(local, "wb") as f:
+        f.write(data)
+    if len(data) != size:
+        raise BjError(f"长度不符（远端 {size} / 本地 {len(data)}）")
+    print(f"已下载 {remote} -> {local}（{len(data)} 字节）", file=sys.stderr)
+
+
+def pick_editor():
+    e = os.environ.get("BJ_EDITOR") or os.environ.get("EDITOR")
+    if e:
+        return e
+    for c in ("code -w", "subl -w", "vim"):
+        if subprocess.run(["which", c.split()[0]], capture_output=True).returncode == 0:
+            return c
+    return "vim"
+
+
+# ---------------------------------------------------------------- 子命令
+
+def cmd_edit(ctx, args):
+    tmpdir = os.path.join(CONF_DIR, "tmp")
+    os.makedirs(tmpdir, exist_ok=True)
+    local = os.path.join(tmpdir, os.path.basename(args.remote.rstrip("/")) or "remote_file")
+    try:
+        pull(ctx, args.remote, local)
+    except BjError as e:
+        print(f"（按新文件处理）{e}", file=sys.stderr)
+        open(local, "w").close()
+    before = open(local, "rb").read()
+    if subprocess.run(f"{pick_editor()} {shlex.quote(local)}", shell=True).returncode != 0:
+        raise BjError("编辑器异常退出")
+    if open(local, "rb").read() == before:
+        print("内容未改动", file=sys.stderr)
+        return
+    push(ctx, local, args.remote)
+
+
+def cmd_run(ctx, args):
+    local = args.script
+    name = os.path.basename(local)
+    remote = f"{RUN_DIR}/{name}"
+    sh_ok(ctx, f"mkdir -p {RUN_DIR}")
+    push(ctx, local, remote)
+    ext = os.path.splitext(name)[1].lower()
+    interp = {".sh": "bash", ".py": "python3",
+              ".r": "Rscript", ".pl": "perl"}.get(ext, "")
+    extra = " ".join(shlex.quote(a) for a in args.args)
+    cmd = f"cd {q(ctx.path)} && {interp} {q(remote)} {extra}".strip()
+    rc, out = sh(ctx, cmd, timeout=args.timeout)
+    if out:
+        print(out)
+    sys.exit(rc)
+
+
+def cmd_submit(ctx, args):
+    local = args.script
+    name = os.path.basename(local)
+    d = args.dir or ctx.path
+    remote = f"{d.rstrip('/')}/{name}" if d != "~" else f"~/{name}"
+    sh_ok(ctx, f"mkdir -p {q(d)}")
+    push(ctx, local, remote)
+    cmd = f"cd {q(d)} && qsub {shlex.quote(name)}"
+    if args.dry_run:
+        print(f"[dry-run] {cmd}")
+        return
+    rc, out = sh(ctx, cmd, timeout=args.timeout)
+    print(out)
+    sys.exit(rc)
+
+
+def probe_items(ctx, level, cls="", asset=""):
+    """单级探测：返回 [{"idx":int,"name":str}]"""
+    env = os.environ.copy()
+    env["BJ_HOST"] = ctx.cfg.get("host", "nvpn")
+    env["BJ_PW_CMD"] = ctx.cfg.get("password_cmd", "")
+    env["BJ_PW_FILE"] = ctx.cfg.get("password_file", "")
+    env["BJ_CLASS"] = cls
+    env["BJ_ASSET"] = asset
+    env["BJ_ACCOUNT"] = ""
+    env["BJ_MENU"] = ""
+    env["BJ_LEVEL_ONLY"] = str(level)
+    try:
+        p = subprocess.run(["expect", "-f", LOGIN_EXP], env=env,
+                           capture_output=True, text=True, timeout=150)
+    except subprocess.TimeoutExpired:
+        raise BjError("探测超时（堡垒机无响应）")
+    items = []
+    for line in (p.stdout or "").splitlines():
+        m = re.search(r"@@ITEM@@(\d+)\t([^\r\n]*)", line.rstrip("\r"))
+        if m:
+            items.append({"idx": int(m.group(1)), "name": m.group(2).strip()})
+        if "@@FAIL@@" in line:
+            raise BjError(f"探测失败: {line.strip()}")
+    if not items:
+        raise BjError(f"第 {level} 级没解析到候选；输出末尾:\n{(p.stdout or '')[-300:]}")
+    return items
+
+
+def match_name(items, want):
+    for it in items:
+        if it["name"] == want:
+            return it["idx"]
+    hits = [it for it in items if want and want in it["name"]]
+    if len(hits) == 1:
+        return hits[0]["idx"]
+    return None
+
+
+def _cache_path(name):
+    d = os.path.join(CONF_DIR, "cache")
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, f"{name}.json")
+
+
+def resolve_menu(ctx, refresh=False, ttl=86400):
+    """把配置里的名字解析成当次菜单序号，结果按目标缓存。
+    序号只活在一次登录里；名字才是持久事实。"""
+    want = [ctx.cfg.get("class", ""), ctx.cfg.get("asset", ""), ctx.cfg.get("account", "")]
+    if not any(want):
+        return ctx.cfg.get("menu", "") or None
+
+    cp = _cache_path(ctx.name)
+    if not refresh and os.path.exists(cp):
+        try:
+            c = json.load(open(cp, encoding="utf-8"))
+            if c.get("want") == want and time.time() - c.get("ts", 0) < ttl:
+                return c["menu"]
+        except (OSError, ValueError, KeyError):
+            pass
+
+    picks = []
+    items = probe_items(ctx, 0)
+    i0 = match_name(items, want[0])
+    if i0 is None:
+        raise BjError(f"资产分类没匹配到「{want[0]}」，候选: "
+                      + "; ".join(f"{it['idx']}={it['name']}" for it in items))
+    picks.append(i0)
+
+    items = probe_items(ctx, 1, cls=want[0])
+    i1 = match_name(items, want[1])
+    if i1 is None:
+        raise BjError(f"目标资产没匹配到「{want[1]}」，候选: "
+                      + "; ".join(f"{it['idx']}={it['name'][:40]}" for it in items))
+    picks.append(i1)
+
+    if want[2]:
+        items = probe_items(ctx, 2, cls=want[0], asset=want[1])
+        i2 = match_name(items, want[2])
+        if i2 is None:
+            raise BjError(f"登录账号没匹配到「{want[2]}」，候选: "
+                          + "; ".join(f"{it['idx']}={it['name']}" for it in items))
+        picks.append(i2)
+
+    menu = ",".join(str(p) for p in picks)
+    try:
+        json.dump({"want": want, "menu": menu, "ts": time.time()},
+                  open(cp, "w", encoding="utf-8"), ensure_ascii=False)
+    except OSError:
+        pass
+    return menu
+
+
+def cmd_probe(ctx, args):
+    """只走到第 N 级菜单，输出候选列表（JSON），供交互选择用"""
+    level = args.level
+    if level not in (0, 1, 2):
+        raise BjError("level 只能是 0/1/2（资产分类 / 目标资产 / 登录账号）")
+    teardown(ctx)
+    close_others(ctx)
+    time.sleep(0.5)
+    items = probe_items(ctx, level,
+                        cls=args.cls or ctx.cfg.get("class", ""),
+                        asset=args.asset or ctx.cfg.get("asset", ""))
+    print(json.dumps({
+        "profile": ctx.name,
+        "level": level,
+        "level_name": ["资产分类", "目标资产", "登录账号"][level],
+        "items": items,
+    }, ensure_ascii=False, indent=2))
+
+
+def cmd_init(ctx, args):
+    """把登录密码放进系统凭据库，避免明文文件与命令行参数"""
+    import getpass
+    svc = ctx.cfg.get("keychain_service", "bj-bastion")
+    acct = args.account or ctx.name
+
+    if args.from_file:
+        pw = open(args.from_file, encoding="utf-8").read().strip()
+    else:
+        if not sys.stdin.isatty():
+            raise BjError("需要在终端里交互输入；脚本场景请用 --from-file")
+        pw = getpass.getpass(f"输入 [{acct}] 的堡垒机登录密码（不回显）: ")
+        if args.verify:
+            again = getpass.getpass("再输一次确认: ")
+            if again != pw:
+                raise BjError("两次输入不一致")
+    if not pw:
+        raise BjError("密码为空")
+
+    if sys.platform == "darwin":
+        r = subprocess.run(
+            ["security", "add-generic-password", "-U", "-s", svc, "-a", acct, "-w", pw],
+            capture_output=True, text=True)
+        if r.returncode != 0:
+            raise BjError(f"写入 Keychain 失败: {r.stderr.strip()}")
+        stored = subprocess.run(
+            ["security", "find-generic-password", "-w", "-s", svc, "-a", acct],
+            capture_output=True, text=True)
+        if stored.stdout.strip() != pw:
+            raise BjError("写入后校验不一致")
+        print(f"已存入 macOS Keychain（service={svc}, account={acct}）")
+        print(f"配置里写：password_cmd = security find-generic-password -w -s {svc} -a {acct}")
+    else:
+        print("当前系统不是 macOS，请改用密码文件（chmod 600）或自备 secret 工具，"
+              "把读取命令填进 password_cmd")
+
+
+def cmd_serve(ctx, args):
+    sh_ok(ctx, f"mkdir -p {SERVE_DIR}")
+    if args.action == "start":
+        name, port, cmdline = args.name, args.port, args.command
+        if not cmdline:
+            cmdline = f"python3 -m http.server {port}"
+        pidf = f"{SERVE_DIR}/{name}.pid"
+        logf = f"{SERVE_DIR}/{name}.log"
+        sh_ok(
+            ctx,
+            f"cd ~ && nohup bash -c {shlex.quote(cmdline)} > {logf} 2>&1 & echo $! > {pidf}; "
+            f"sleep 1; cat {pidf}",
+            timeout=40,
+        )
+        addr = ctx.cfg.get("addr", "<节点IP>")
+        print(f"已在 [{ctx.name}] 启动 {name}")
+        print(f"访问: http://{addr}:{port}/")
+        print(f"日志: bj -p {ctx.name} serve log {name}")
+    elif args.action == "stop":
+        sh(ctx, f"kill $(cat {SERVE_DIR}/{args.name}.pid) 2>/dev/null; "
+                f"rm -f {SERVE_DIR}/{args.name}.pid; echo stopped")
+        print(f"已停止 {args.name}")
+    elif args.action == "list":
+        rc, out = sh(ctx, f"for f in {SERVE_DIR}/*.pid; do [ -e \"$f\" ] || continue; "
+                          f"n=$(basename $f .pid); p=$(cat $f); "
+                          f"if kill -0 $p 2>/dev/null; then s=运行中; else s=已退出; fi; "
+                          f"echo \"$n  pid=$p  $s\"; done")
+        print(out or "（没有托管的服务）")
+    elif args.action == "log":
+        rc, out = sh(ctx, f"tail -40 {SERVE_DIR}/{args.name}.log 2>/dev/null")
+        print(out or "（无日志）")
+
+
+def cmd_find(ctx, args):
+    base = args.path or "~"
+    rc, out = sh(ctx, f"find {q(base)} -maxdepth 6 -iname {shlex.quote(args.name)} "
+                      f"-printf '%TY-%Tm-%Td %10s %p\\n' 2>/dev/null | head -60", timeout=120)
+    print(out)
+    sys.exit(rc)
+
+
+def cmd_mon(ctx, args):
+    try:
+        while True:
+            rc, out = sh(ctx, args.command, timeout=max(30, args.interval * 5))
+            os.system("clear")
+            print(f"[{ctx.name}] {args.command}    每 {args.interval}s    Ctrl-C 退出\n")
+            print(out or "(无输出)")
+            print(f"\n[rc={rc}]  {time.strftime('%H:%M:%S')}")
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        print()
+
+
+def cmd_attach(ctx, args):
+    ensure(ctx)
+    print("接管中，退出用 Ctrl-b d", file=sys.stderr)
+    subprocess.run(TMUX_BASE + ["attach", "-t", ctx.session])
+    tmux("resize-window", "-t", ctx.target, "-x", str(WIDTH), "-y", str(HEIGHT))
+
+
+def cmd_status(ctx, args):
+    mode, cached_menu = "-", "-"
+    try:
+        c = json.load(open(_cache_path(ctx.name), encoding="utf-8"))
+        mode = c.get("ready_mode") or "-"
+        cached_menu = c.get("menu") or "-"
+    except (OSError, ValueError):
+        pass
+    if not has_session(ctx):
+        print(f"[{ctx.name}] 未连接  ({ctx.cfg.get('label', '')})")
+        print(f"名字→序号缓存: menu={cached_menu}  就绪判定={mode}")
+        return
+    alive = is_alive(ctx)
+    print(f"[{ctx.name}] {ctx.cfg.get('label', '')}  会话 {ctx.session}  存活: {'是' if alive else '否'}")
+    print(f"名字→序号缓存: menu={cached_menu}  就绪判定={mode}")
+    print("--- pane 末尾 ---")
+    print("\n".join(pane(ctx).splitlines()[-12:]))
+
+
+def main():
+    p = argparse.ArgumentParser(prog="bj", description="通过堡垒机操作集群（多目标）")
+    p.add_argument("-p", "--profile", default=None,
+                   help="目标名；不写则依次取 AGENTS.md、BJ_PROFILE、default")
+    sub = p.add_subparsers(dest="cmd")
+
+    sub.add_parser("list", help="列出目标")
+
+    ini = sub.add_parser("init", help="把登录密码存入系统凭据库（不回显、不落盘）")
+    ini.add_argument("--from-file", help="从已有密码文件迁移")
+    ini.add_argument("--account", help="Keychain 里的 account 名，默认取目标名")
+    ini.add_argument("--verify", action="store_true", help="要求输入两次")
+    sub.add_parser("up", help="建立/复活会话")
+
+    pr = sub.add_parser("probe", help="分级探测菜单候选（供首次配置用）")
+    pr.add_argument("level", type=int)
+    pr.add_argument("--class", dest="cls", help="已选定的资产分类名")
+    pr.add_argument("--asset", help="已选定的目标资产名")
+    sub.add_parser("down", help="断开")
+    sub.add_parser("status", help="查看状态")
+    sub.add_parser("attach", help="人工接管")
+    sub.add_parser("reconnect", help="强制重连")
+
+    s = sub.add_parser("sh", help="执行命令")
+    s.add_argument("command")
+    s.add_argument("--timeout", type=int, default=120)
+
+    r = sub.add_parser("run", help="上传并执行本地脚本")
+    r.add_argument("script")
+    r.add_argument("args", nargs="*")
+    r.add_argument("--timeout", type=int, default=600)
+
+    sb = sub.add_parser("submit", help="上传并 qsub 提交")
+    sb.add_argument("script")
+    sb.add_argument("--dir")
+    sb.add_argument("--timeout", type=int, default=120)
+    sb.add_argument("--dry-run", action="store_true")
+
+    sv = sub.add_parser("serve", help="远端常驻服务")
+    sv.add_argument("action", choices=["start", "stop", "list", "log"])
+    sv.add_argument("name", nargs="?")
+    sv.add_argument("port", nargs="?", type=int)
+    sv.add_argument("command", nargs="?")
+
+    ps = sub.add_parser("push", help="上传文件")
+    ps.add_argument("local")
+    ps.add_argument("remote")
+
+    pl = sub.add_parser("pull", help="下载文件")
+    pl.add_argument("remote")
+    pl.add_argument("local")
+
+    e = sub.add_parser("edit", help="编辑远端脚本")
+    e.add_argument("remote")
+
+    l = sub.add_parser("ls", help="列目录")
+    l.add_argument("path", nargs="?")
+
+    f = sub.add_parser("find", help="远端查找文件")
+    f.add_argument("name")
+    f.add_argument("path", nargs="?")
+
+    m = sub.add_parser("mon", help="循环监视")
+    m.add_argument("command")
+    m.add_argument("interval", nargs="?", type=int, default=5)
+
+    args = p.parse_args()
+
+    if args.cmd == "list":
+        for name, cfg in load_profiles().items():
+            print(f"{name:10s} {cfg.get('label', '')}")
+            print(f"{'':10s} 分类={cfg.get('class') or '-'}  节点={cfg.get('asset') or '-'}  "
+                  f"账号={cfg.get('account') or '(未选)'}  目录={cfg.get('path') or '-'}")
+        return
+
+    try:
+        ctx = Ctx(args.profile)
+        if args.cmd == "up":
+            print("已连接（复用现有会话）" if not up(ctx) else "已连接")
+        elif args.cmd == "reconnect":
+            up(ctx, force=True, refresh_menu=True)
+            print("已重连")
+        elif args.cmd == "down":
+            teardown(ctx)
+            print("已断开")
+        elif args.cmd == "status":
+            cmd_status(ctx, args)
+        elif args.cmd == "probe":
+            cmd_probe(ctx, args)
+        elif args.cmd == "init":
+            cmd_init(ctx, args)
+        elif args.cmd == "attach":
+            cmd_attach(ctx, args)
+        elif args.cmd == "sh":
+            rc, out = sh(ctx, args.command, timeout=args.timeout)
+            if out:
+                print(out)
+            sys.exit(rc)
+        elif args.cmd == "run":
+            cmd_run(ctx, args)
+        elif args.cmd == "submit":
+            cmd_submit(ctx, args)
+        elif args.cmd == "serve":
+            if args.action in ("stop", "log") and not args.name:
+                raise BjError("需要服务名")
+            if args.action == "start" and not (args.name and args.port):
+                raise BjError('用法: bj serve start 名称 端口 "启动命令"')
+            cmd_serve(ctx, args)
+        elif args.cmd == "push":
+            push(ctx, args.local, args.remote)
+        elif args.cmd == "pull":
+            pull(ctx, args.remote, args.local)
+        elif args.cmd == "edit":
+            cmd_edit(ctx, args)
+        elif args.cmd == "ls":
+            rc, out = sh(ctx, f"ls -lh --time-style=long-iso {q(args.path or '.')}")
+            print(out)
+            sys.exit(rc)
+        elif args.cmd == "find":
+            cmd_find(ctx, args)
+        elif args.cmd == "mon":
+            cmd_mon(ctx, args)
+        else:
+            p.print_help()
+    except BjError as e:
+        print(f"bj: {e}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()

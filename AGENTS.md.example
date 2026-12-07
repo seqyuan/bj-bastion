@@ -1,0 +1,18 @@
+# AGENTS.md 片段示例
+
+把下面这段贴到项目根目录的 `AGENTS.md` 里，这个项目就会固定使用指定的
+集群目标与工作目录，`bj run` / `bj submit` 默认在该目录下执行。
+
+```markdown
+## 集群
+- profile: default
+- asset: 10.0.0.10
+- account: your_account
+- path: /home/your_account/projects/myproj
+```
+
+- `profile` 对应 `~/.bj/config` 里的段名
+- `asset` / `account` 是堡垒机菜单里的名字（不是序号），只写能唯一匹配的片段即可
+- `path` 是远端项目目录
+
+优先级：命令行 `bj -p` > 本文件 > 环境变量 `BJ_PROFILE` > `default`。

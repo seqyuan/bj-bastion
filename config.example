@@ -1,0 +1,33 @@
+# bj 配置示例
+# 复制到 ~/.bj/config 后按实际环境修改。
+#
+# host            对应 ~/.ssh/config 里的别名（指向你的堡垒机）
+# password_cmd    从系统凭据库取密码的命令，输出到 stdout 即可
+#                 推荐用它，密码不落盘、不进命令行参数
+# password_file   备选：权限 600 的密码文件
+# class/asset/account  堡垒机菜单里的“名字”，不是序号
+# path            该节点上常用项目目录，bj run / bj submit 的工作目录
+# addr            节点在本机可直连的地址，用于 serve 拼访问链接
+
+[default]
+host = bastion
+password_cmd = security find-generic-password -w -s bj-bastion -a your_account
+# password_file = ~/.bj/secret
+class = 示例-资产分类
+asset = 10.0.0.10
+account = your_account
+path = ~/
+addr = 10.0.0.10
+label = SGE 登录节点
+
+# 同一堡垒机上的另一个节点，用 bj -p gpu ... 切换
+# 注意：多数堡垒机限制并发会话，bj 会自动关闭其它会话
+[gpu]
+host = bastion
+password_cmd = security find-generic-password -w -s bj-bastion -a your_account
+class = 示例-资产分类
+asset = 10.0.0.11
+account = your_account
+path = ~/
+addr = 10.0.0.11
+label = GPU 节点

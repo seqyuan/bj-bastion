@@ -1,0 +1,115 @@
+---
+name: bastion-cluster
+description: 通过交互式菜单堡垒机在本机操作集群。用户提到堡垒机、集群、qsub、qstat、投递或查看任务、登录节点，或在项目里读写远端脚本与数据、启动节点服务、查找集群文件时使用。
+---
+
+# 堡垒机集群操作（bj）
+
+目标环境的堡垒机是**交互式菜单式跳板**：ssh 登录后要用序号或名字选「资产分类 → 目标节点 → 登录账号」，不是标准 SSH 跳板。因此 `ProxyJump`、`sshpass`、VSCode Remote-SSH、端口转发全部不可用（`-L`/`-D` 实测被服务端拒绝）。
+
+`bj` 用 tmux 持有一个持久 pty、expect 过菜单、`send-keys` 注入命令、`capture-pane` 取回输出，是当前唯一能无人化的通路。
+
+## 开始之前
+
+```bash
+bj list          # 看已配置的目标
+bj status        # 看当前目标是否已连接、用的哪级缓存
+```
+
+**优先级**：命令行 `-p` > 项目 `AGENTS.md` 的 `## 集群` 段 > 环境变量 `BJ_PROFILE` > `default`。
+
+## 项目级配置
+
+在项目根的 `AGENTS.md` 加一段，让这个项目固定用哪个节点、哪个目录：
+
+```markdown
+## 集群
+- profile: default
+- asset: 10.0.0.10
+- account: your_account
+- path: /home/your_account/projects/xxx
+```
+
+`path` 会成为 `bj run` / `bj submit` 的工作目录。同一台机器上不同项目用不同目录时，这是唯一需要写的地方。
+
+## 首次配置某个节点（不要让用户手动数序号）
+
+菜单序号会随堡垒机增删节点变化，甚至同一个序号在不同节点上指向完全不同的账号（实测遇到过：某节点根本没有序号 N 对应的账号）。**只记录名字，永远不记序号。** `bj` 在每次登录前会把名字解析成当次序号，缓存到 `~/.bj/cache/<profile>.json`（TTL 一天，`bj reconnect` 强制刷新）。
+
+探测只是为了拿候选给用户选：
+
+```bash
+bj probe 0                                          # 资产分类
+bj probe 1 --class '示例-资产分类'                    # 目标节点
+bj probe 2 --class '示例-资产分类' --asset '10.0.0.10'  # 登录账号
+```
+
+每条返回 JSON。把 `items` 里的 `name` 用 AskUserQuestion 让用户选，**记录选中的名字**（可只取能唯一匹配的片段，如 `10.0.0.10`），写进 `~/.bj/config` 或项目 `AGENTS.md`。
+
+匹配规则：先精确相等，再唯一包含。匹配不到时 `bj` 会报错并列出候选，照着改配置即可。
+
+## 密码
+
+不要向用户索要密码文本，也不要把密码写进配置或命令行。让用户自己执行：
+
+```bash
+bj init        # getpass 交互输入，写入系统凭据库
+```
+
+配置里只放读取命令（`password_cmd`），登录时由 expect 执行，明文只在 expect 进程内存里。用户在终端输入的过程与对话无关。
+
+## 跨用户兼容（不同 .bashrc 风格）
+
+登录成功的判定**不依赖提示符外观**。`wait_shell()` 先用 prompt 快速判定（`$ # % > ❯` 结尾都认），5 秒内认不出来就退化成「反复发 `echo __BJRDY_<随机>__`，等它出现」——与 `PS1` 是常规、带颜色、多行还是空的，都无关。
+
+每次登录会把实际用的判定方式记进 `~/.bj/cache/<profile>.json` 的 `ready_mode`，`bj status` 可见：
+
+- `ready_mode=prompt`：提示符常规，走快路径
+- `ready_mode=marker`：该用户 PS1 非常规或为空，走标记探测。**这是正常现象，不需要改配置**
+
+验证某台机器在不依赖提示符时也能登录：
+
+```bash
+BJ_FORCE_MARKER=1 bj reconnect
+BJ_FORCE_MARKER=1 bj sh 'hostname'
+```
+
+**已考虑的其他差异**：登录横幅/MOTD/conda 提示都在发命令之前，不影响标记边界；`alias ls='ls --color'` 因 `capture-pane` 读渲染后屏幕而不含 ANSI；多行 PS1 会整段被「含命令文本那行之前全部丢弃」的逻辑清掉；`stty -echo` 时找不到命令回显就不剥离，输出依然完整。
+
+## 常用命令
+
+```bash
+bj sh 'qstat -u $USER'                    # 执行单行命令，返回 stdout 与退出码
+bj sh 'qhost | head'                      # 看节点
+bj run ./pipeline.sh sampleA              # 上传到 ~/.bj_run/ 并在 path 下执行
+bj submit ./job.sh --dir ~/work           # 上传并 qsub；先加 --dry-run 演一遍
+bj push 本地 远端 / bj pull 远端 本地       # 文件往返，md5 校验，失败自动重试
+bj edit ~/work/run.sh                     # 拉回本地编辑后自动推回
+bj find '*.R' ~/work                      # 远端查找
+bj serve start app 5051 'python app.py'   # 常驻服务，返回 http://<addr>:5051/
+bj serve list / log app / stop app
+bj mon 'qstat -u $USER' 5                 # 循环刷新（人看用；AI 用 bj sh 即可）
+bj attach                                 # 人工接管，全屏交互程序用
+```
+
+## 硬约束
+
+1. **堡垒机通常只允许一条会话在线**。`bj` 切目标时会自动关掉其它 `bjvpn-*` 会话，并带退避重试；不要并行跑两个目标，会互相踢掉。典型症状：第二个连接在选完账号后直接 EOF，表现为「tmux 会话已消失」且耗时异常短。
+2. 命令跑在**登录节点**，不是计算节点。算力任务必须 `qsub`。计算节点通常不能直接 ssh。
+3. 本地 tmux 会话断了，前台进程就没了。长流程用 `nohup ... &`，或 `bj serve`。
+4. `bj sh` 只接受单行；多行/复杂逻辑先落成本地脚本再 `bj run`。
+5. 单行输出超过 pane 宽度会折行；超长输出建议重定向到远端文件再 `bj pull`。
+6. 会话空闲会被堡垒机掐断，`bj sh` 会自动重连（代价几秒），不必手动 `up`。
+7. 远端节点上起的 web 服务，若本机与该网段连通，可直接用浏览器访问 `IP:port`。要 IDE 体验就在登录节点起 JupyterLab 或 code-server，而不是折腾 SSH 隧道。
+8. **不要给目标机加公钥做直连**，除非确认 sshd 读 `authorized_keys`。很多环境的 sshd 走 `AuthorizedKeysCommand` 或统一认证，追加公钥无效——判据是：用该机自身的 key `ssh localhost` 若也被拒，就说明文件根本没被读取。想直连只能让管理员改 sshd 策略。
+
+## 排错
+
+| 现象 | 处理 |
+|---|---|
+| `登录未完成` + 最后几行有菜单 | 名字匹配失败，跑 `bj -p <目标> probe <层级>` 重新对一次 |
+| `命令 Ns 未返回` | 命令可能在等输入；确认远端状态后 `bj reconnect` |
+| `bj: 没有这个目标` | `bj list` 看可用名，或检查 AGENTS.md 的 profile 拼写 |
+| `探测失败: @@FAIL@@nopassword` | 没配密码来源，跑 `bj init` |
+| 堡垒机报 `Network is unreachable` | 网络抖动，等 30 秒再试，先 `nc -z <堡垒机> <端口>` 确认 |
+| 第二个目标连不上 | 并发会话限制，`bj down` 再切 |
